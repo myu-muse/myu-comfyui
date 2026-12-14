@@ -1,0 +1,17 @@
+# ComfyUI のモデル探索パスを Network Volume 側へ向ける設定。
+# イメージ内の ComfyUI 本体は /opt/comfyui、モデル類は従来どおり
+# Volume（/workspace にマウント）の旧 ComfyUI ツリー配下に置く。
+# → モデルファイルを一切移動せずにイメージ化できる。
+volume:
+    base_path: /workspace/ComfyUI/
+    checkpoints: models/checkpoints
+    loras: models/loras
+    vae: models/vae
+    upscale_models: models/upscale_models
+    pulid: models/pulid
+    insightface: models/insightface
+    SEEDVR2: models/SEEDVR2
+    clip: models/clip
+    clip_vision: models/clip_vision
+    embeddings: models/embeddings
+    controlnet: models/controlnet

@@ -1,0 +1,79 @@
+# myu-pipeline: RunPod 本番 ComfyUI スタックのカスタムイメージ
+#
+# 方針（INVENTORY.md が正本）:
+# - 土台は現行デプロイと同一の RunPod 標準 PyTorch イメージ（torch/CUDA/Python を現行と一致させる）
+# - イメージに入れるのは「コードと依存」だけ: ComfyUI 本体 + カスタムノード3点 + venv 依存
+# - モデル類（チェックポイント/LoRA/SeedVR2/PuLID/insightface 等）は入れない。
+#   Network Volume を /workspace にマウントし、extra_model_paths.yaml で参照する
+# - 依存は時代整合セットで固定（requirements-pins.txt）。最新化は禁止
+#
+# 値取り結果（INVENTORY.md §9、2026-12-15 rina-nude-set セッションで Volume 実物から取得済み）:
+# - ノード3点の commit と依存ピンは実測値で固定済み（下記）
+# - ComfyUI 本体は .git 削除済みで commit は取得不可だったため、comfyui_version.py の
+#   バージョン 0.3.49 に対応するリリースタグ v0.3.49 で固定する（タグの存在は公開リリースで確認済み。
+#   元の commit と完全一致するかは未検証なので、初回ビルド後のスモークで現行との差を見ること）
+# - venv の torch 実バージョンは 2.4.1+cu124 で確定（ベースイメージのタグ表記は 2.4.0）
+
+FROM runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
+
+# --- 固定するリビジョン（2026-12-15 実測値） ---
+ARG COMFYUI_REF=v0.3.49
+ARG PULID_REF=93e0c4c226b87b23c0009d671978bad0e77289ff
+ARG IMPACT_PACK_REPO=https://github.com/ltdrdata/ComfyUI-Impact-Pack
+ARG IMPACT_PACK_REF=e98ec4afb0d917b2848d1454b160395e805e7522
+# numz/ComfyUI-SeedVR2_VideoUpscaler: pyproject で v2.5.24 確定。タグでなく実測 HEAD で固定
+ARG SEEDVR2_REF=f7362118d67db1045f4374428a0f5c814c7d0b7a
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1
+
+# ComfyUI の実行に必要な OS パッケージ（現行イメージで不足した分のみ。過剰に入れない）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git curl ffmpeg libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# --- venv: 現行 Volume の焼き込み（bake_env.sh）と同じ作り方を /opt/venv に再現 ---
+# --system-site-packages でベースイメージの torch を再利用する（torch は再インストールしない）
+RUN python3 -m venv --system-site-packages /opt/venv
+ENV PATH=/opt/venv/bin:$PATH \
+    VIRTUAL_ENV=/opt/venv
+
+# --- ComfyUI 本体 ---
+RUN git clone https://github.com/comfyanonymous/ComfyUI /opt/comfyui \
+    && git -C /opt/comfyui checkout "$COMFYUI_REF"
+
+# --- カスタムノード3点（現役はこの3点のみ） ---
+RUN git clone https://github.com/cubiq/PuLID_ComfyUI /opt/comfyui/custom_nodes/PuLID_ComfyUI \
+    && git -C /opt/comfyui/custom_nodes/PuLID_ComfyUI checkout "$PULID_REF"
+RUN git clone "$IMPACT_PACK_REPO" /opt/comfyui/custom_nodes/ComfyUI-Impact-Pack \
+    && git -C /opt/comfyui/custom_nodes/ComfyUI-Impact-Pack checkout "$IMPACT_PACK_REF"
+# Volume 上の実フォルダ名は seedvr2_videoupscaler。ノード登録名が変わらないよう実物に合わせる
+RUN git clone https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler /opt/comfyui/custom_nodes/seedvr2_videoupscaler \
+    && git -C /opt/comfyui/custom_nodes/seedvr2_videoupscaler checkout "$SEEDVR2_REF"
+
+# --- 依存の投入（bake_env.sh と同じ順序） ---
+RUN pip install --no-input -r /opt/comfyui/requirements.txt \
+    && pip install --no-input -r /opt/comfyui/custom_nodes/PuLID_ComfyUI/requirements.txt \
+    && pip install --no-input -r /opt/comfyui/custom_nodes/ComfyUI-Impact-Pack/requirements.txt \
+    && pip install --no-input ultralytics
+# SeedVR2 用の追加分（2026-12-15 pip freeze 実測値で固定）
+RUN pip install --no-input rotary-embedding-torch==0.9.2 gguf==0.19.0 omegaconf==2.4.0
+# 時代整合セットのピンを最後に当て直す（Pod での修復で実績のある順序）
+COPY requirements-pins.txt /tmp/requirements-pins.txt
+RUN pip install --no-input -r /tmp/requirements-pins.txt
+
+# 焼き込み時の自己検証（bake_env.sh の検証と同じ import 群 + ノード依存）
+RUN python -c "import einops, insightface, facexlib, cv2, ultralytics, torch, onnxruntime; \
+import transformers, diffusers, peft, accelerate, huggingface_hub, tokenizers; \
+print('IMPORTS_OK torch', torch.__version__, \
+      'transformers', transformers.__version__, 'diffusers', diffusers.__version__)"
+
+# --- モデル探索パス（Volume 側）とエントリポイント ---
+COPY extra_model_paths.yaml /opt/comfyui/extra_model_paths.yaml
+COPY entrypoint.sh /opt/entrypoint.sh
+RUN chmod +x /opt/entrypoint.sh
+
+WORKDIR /opt/comfyui
+EXPOSE 8188 22
+ENTRYPOINT ["/opt/entrypoint.sh"]

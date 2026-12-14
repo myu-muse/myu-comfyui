@@ -1,0 +1,78 @@
+# myu-comfyui イメージのビルド & GHCR への push
+# 配置先: リポジトリの .github/workflows/build.yml
+# リポジトリ直下に Dockerfile / requirements-pins.txt / extra_model_paths.yaml / entrypoint.sh を置くこと。
+#
+# 注意（既知のリスク）:
+# - ベースイメージ（runpod/pytorch devel）が大きく、完成イメージは 15GB 前後になる見込み。
+#   GitHub ホストランナーの空きディスクは逼迫しやすいため、ビルド前にディスク解放ステップを入れている。
+# - 初回ビルドは pip 投入が重く 30〜60 分かかる見込み（キャッシュが効く2回目以降は短縮）。
+name: build-image
+
+on:
+  workflow_dispatch:
+    inputs:
+      comfyui_ref:
+        description: "ComfyUI の ref（2026-12-15 値取り: バージョン 0.3.49 のタグ。commit は .git 削除で取得不可だった）"
+        required: false
+        default: "v0.3.49"
+      pulid_ref:
+        description: "PuLID_ComfyUI の commit（2026-12-15 Volume 実測値）"
+        required: false
+        default: "93e0c4c226b87b23c0009d671978bad0e77289ff"
+      impact_pack_ref:
+        description: "ComfyUI-Impact-Pack の commit（2026-12-15 Volume 実測値）"
+        required: false
+        default: "e98ec4afb0d917b2848d1454b160395e805e7522"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 大型イメージ向け: ランナーの不要分を消して空きを確保する
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          large-packages: true
+          docker-images: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/myu-comfyui
+          tags: |
+            type=ref,event=tag
+            type=sha,format=short
+            type=raw,value=latest
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            COMFYUI_REF=${{ inputs.comfyui_ref || 'v0.3.49' }}
+            PULID_REF=${{ inputs.pulid_ref || '93e0c4c226b87b23c0009d671978bad0e77289ff' }}
+            IMPACT_PACK_REF=${{ inputs.impact_pack_ref || 'e98ec4afb0d917b2848d1454b160395e805e7522' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

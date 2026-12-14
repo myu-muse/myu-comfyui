@@ -1,0 +1,10 @@
+# 時代整合セット（2026-12-14 rp1216-night で確定。最新化禁止）
+# 最新版を入れると transformers の自己破損に連鎖し diffusers.loaders が
+# import 不能になった実績があるため、Dockerfile では全 requirements の
+# 投入後にこのピンを「最後に」当て直す（Pod での修復と同じ順序）。
+transformers==4.46.3
+huggingface_hub==0.26.5
+peft==0.17.1
+accelerate==1.1.1
+diffusers==0.30.3
+tokenizers==0.20.3
