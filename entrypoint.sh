@@ -6,12 +6,16 @@
 set -e
 
 if [ -n "$PUBLIC_KEY" ]; then
+  # ホスト鍵を生成する（RunPod 標準イメージの開始処理を entrypoint が
+  # バイパスするため、鍵が無いと sshd が起動できず SSH 不通になる。
+  # 2026-12-15 初回スモークの不具合修正）
+  ssh-keygen -A
   mkdir -p /root/.ssh
   grep -qxF "$PUBLIC_KEY" /root/.ssh/authorized_keys 2>/dev/null || echo "$PUBLIC_KEY" >> /root/.ssh/authorized_keys
   chmod 700 /root/.ssh
   chmod 600 /root/.ssh/authorized_keys
   # ベースイメージ同梱の sshd を起動（既に起動済みなら何もしない）
-  mkdir -p /run/sshd
+  mkdir -p /var/run/sshd
   pgrep -x sshd >/dev/null 2>&1 || /usr/sbin/sshd || true
 fi
 
