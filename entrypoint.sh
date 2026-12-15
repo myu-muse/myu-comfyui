@@ -5,6 +5,30 @@
 # モデル類は /workspace（Network Volume マウント）側を extra_model_paths.yaml で参照する。
 set -e
 
+# --- イメージ版 Pod の不足分の自動補完（2026-12-15 rina-poses で手作業対応した2点の恒久化） ---
+# 1) 仕上げ用参照画像（runner_set の SCORE_REF 一式＝pulid-ref-* と src-sae-front.png）を
+#    Volume 側 ComfyUI/input から /opt/comfyui/input へ取り込む。
+#    参照画像は差し替えがあり得るためイメージには同梱せず、Volume を正本として起動の
+#    たびにコピーする（Public イメージに顔参照を含めない意味もある）。冪等。
+if [ -d /workspace/ComfyUI/input ]; then
+  mkdir -p /opt/comfyui/input
+  for f in /workspace/ComfyUI/input/pulid-ref-* /workspace/ComfyUI/input/src-sae-front.png; do
+    if [ -f "$f" ]; then cp -f "$f" /opt/comfyui/input/; fi
+  done
+fi
+# 2) PuLID ノード用 InsightFace（antelopev2）の読み込み先を Volume 側へリンクする。
+#    extra_model_paths.yaml の insightface 指定だけでは実読み込みが
+#    /opt/comfyui/models/insightface を見に行くケースがあったための恒久策。冪等
+#    （既にリンク済みなら何もしない。実ディレクトリがある場合は空の時だけ置き換える）。
+if [ -d /workspace/ComfyUI/models/insightface ] && [ ! -L /opt/comfyui/models/insightface ]; then
+  if [ -d /opt/comfyui/models/insightface ]; then
+    rmdir /opt/comfyui/models/insightface 2>/dev/null || true
+  fi
+  if [ ! -e /opt/comfyui/models/insightface ]; then
+    ln -s /workspace/ComfyUI/models/insightface /opt/comfyui/models/insightface
+  fi
+fi
+
 if [ -n "$PUBLIC_KEY" ]; then
   # ホスト鍵を生成する（RunPod 標準イメージの開始処理を entrypoint が
   # バイパスするため、鍵が無いと sshd が起動できず SSH 不通になる。
