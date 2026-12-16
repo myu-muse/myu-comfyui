@@ -29,8 +29,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
 # ComfyUI の実行に必要な OS パッケージ（現行イメージで不足した分のみ。過剰に入れない）
+# rsync は v0.1.3 の localize_models.sh（モデル内蔵コピー）で使用する。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      git curl ffmpeg libgl1 libglib2.0-0 \
+      git curl ffmpeg libgl1 libglib2.0-0 rsync \
     && rm -rf /var/lib/apt/lists/*
 
 # --- venv: 現行 Volume の焼き込み（bake_env.sh）と同じ作り方を /opt/venv に再現 ---
@@ -69,10 +70,15 @@ import transformers, diffusers, peft, accelerate, huggingface_hub, tokenizers; \
 print('IMPORTS_OK torch', torch.__version__, \
       'transformers', transformers.__version__, 'diffusers', diffusers.__version__)"
 
-# --- モデル探索パス（Volume 側）とエントリポイント ---
+# --- モデル探索パスとエントリポイント ---
+# v0.1.3: extra_model_paths.yaml は「内蔵 /opt/local-models 先頭、Volume フォールバック」。
+# localize_models.sh は entrypoint から呼ばれ、モデル一式の内蔵コピーと
+# ハッシュ検証を行う。restart_comfyui.sh は安全な再起動の常駐スクリプト。
 COPY extra_model_paths.yaml /opt/comfyui/extra_model_paths.yaml
 COPY entrypoint.sh /opt/entrypoint.sh
-RUN chmod +x /opt/entrypoint.sh
+COPY localize_models.sh /opt/localize_models.sh
+COPY restart_comfyui.sh /opt/restart_comfyui.sh
+RUN chmod +x /opt/entrypoint.sh /opt/localize_models.sh /opt/restart_comfyui.sh
 
 WORKDIR /opt/comfyui
 EXPOSE 8188 22

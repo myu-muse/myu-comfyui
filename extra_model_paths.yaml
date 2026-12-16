@@ -1,7 +1,17 @@
-# ComfyUI のモデル探索パスを Network Volume 側へ向ける設定。
-# イメージ内の ComfyUI 本体は /opt/comfyui、モデル類は従来どおり
-# Volume（/workspace にマウント）の旧 ComfyUI ツリー配下に置く。
-# → モデルファイルを一切移動せずにイメージ化できる。
+# ComfyUI のモデル探索パス設定（v0.1.3〜）。
+# イメージ内の ComfyUI 本体は /opt/comfyui。モデル類の正本は従来どおり
+# Volume（/workspace にマウント）の旧 ComfyUI ツリー配下。
+# v0.1.3 で、entrypoint が起動時にモデル一式を内蔵ディスク
+# /opt/local-models へコピー＆検証するようになったため、探索は
+# 「local（内蔵・高速）を先頭、volume をフォールバック」とする。
+# local が空（Volume 未マウント等）でも volume 側だけで従来どおり動く。
+# セッション中の yaml 書き換えは v0.1.3 以降は不要・禁止。
+local:
+    base_path: /opt/local-models/
+    checkpoints: checkpoints
+    loras: loras
+    pulid: pulid
+    SEEDVR2: SEEDVR2
 volume:
     base_path: /workspace/ComfyUI/
     checkpoints: models/checkpoints
