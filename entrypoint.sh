@@ -3,7 +3,8 @@
 # 1) RunPod の SSH を最初に生かす（PUBLIC_KEY 環境変数があれば authorized_keys へ入れ sshd を起動）
 # 2) モデル一式の内蔵コピーをバックグラウンドで開始する（v0.1.4〜裏流し。
 #    ComfyUI はコピー完了を待たず、揃うまでは Volume 側から読む）
-# 3) ComfyUI をフォアグラウンドで起動する
+# 3) supervisord を exec で起動し、コンテナの PID 1 とする（v0.1.5〜）。
+#    ComfyUI は supervisord の program として起動する
 # モデル類の正本は /workspace（Network Volume マウント）側。
 # extra_model_paths.yaml は「内蔵 /opt/local-models を先頭、Volume をフォールバック」。
 #
@@ -12,6 +13,16 @@
 # 実績あり）。v0.1.4 では sshd → ComfyUI の順に即起動し、localize は裏で流す。
 # localize の失敗（容量不足・個別ファイルの検証落ち）は ComfyUI を止めない
 # （該当ファイルは Volume 読みのまま残る）。
+#
+# v0.1.5 との差分: v0.1.4 までは ComfyUI を exec で本体プロセスにしていたため、
+# ComfyUI を止めるとコンテナごと再起動し、後から起動した常駐プログラムが
+# 戻らなかった。v0.1.5 では PID 1 を supervisord にし、ComfyUI はその管理下で
+# 起動する（supervisorctl restart comfyui で単独再起動が可能）。セッション
+# 常駐プログラムも /run/supervisor/session.d/ に定義を置いて supervisord の
+# program として登録できる（autostart=false、開始はセッション側の明示操作）。
+# localize は一回限りの処理で状態もファイル（.copy_done）で持つため、
+# supervisord の管理下には置かず従来通り entrypoint のバックグラウンドのまま
+# とした（監督対象は長駐サービスに限る方が単純）。
 set -e
 
 # --- RunPod の SSH（v0.1.4: 最初に起動する） ---
@@ -61,7 +72,11 @@ fi
 echo "[entrypoint] starting model localization in background (files publish one by one after hash verification)"
 /opt/localize_models.sh &
 
-cd /opt/comfyui
+# --- supervisord（v0.1.5: PID 1 として exec。ComfyUI は program として起動） ---
+# 実行時ディレクトリを用意する: ソケット置き場と、セッション常駐プログラムの
+# 定義置き場（起動のたびに空であることが前提。/run はコンテナ再起動で消える）。
+mkdir -p /run/supervisor/session.d /var/log/supervisor
 # ログは標準出力へ（Volume に書くとクォータ枯渇で生成が全件エラーになった実績があるため、
-# ファイルに残す場合もコンテナ側 /tmp を使うこと）
-exec /opt/venv/bin/python main.py --listen 0.0.0.0 --port 8188
+# ファイルに残す場合もコンテナ側 /tmp を使うこと。supervisord 自身のログと
+# ComfyUI のログの扱いは supervisord.conf / conf.d/comfyui.conf 側の設定に従う）
+exec /opt/venv/bin/supervisord -c /etc/supervisor/supervisord.conf

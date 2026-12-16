@@ -64,6 +64,14 @@ RUN pip install --no-input rotary-embedding-torch==0.9.2 gguf==0.19.0 omegaconf=
 COPY requirements-pins.txt /tmp/requirements-pins.txt
 RUN pip install --no-input -r /tmp/requirements-pins.txt
 
+# --- supervisord（v0.1.5: PID 1 の監督プログラム） ---
+# ComfyUI を entrypoint の exec（本体プロセス）から supervisord の program に
+# 移し、supervisorctl restart comfyui で単独再起動できるようにするための導入。
+# supervisor 4.2.5 は起動時に pkg_resources を import するため、setuptools は
+# pkg_resources が残る <81 で固定する（80.9.0）。
+RUN pip install --no-input supervisor==4.2.5 setuptools==80.9.0
+RUN supervisord --version
+
 # 焼き込み時の自己検証（bake_env.sh の検証と同じ import 群 + ノード依存）
 RUN python -c "import einops, insightface, facexlib, cv2, ultralytics, torch, onnxruntime; \
 import transformers, diffusers, peft, accelerate, huggingface_hub, tokenizers; \
@@ -75,11 +83,17 @@ print('IMPORTS_OK torch', torch.__version__, \
 # localize_models.sh は entrypoint から呼ばれ、モデル一式の内蔵コピーと
 # ハッシュ検証を行う。v0.1.4 では entrypoint が sshd → ComfyUI を即起動し、
 # localize はバックグラウンドでファイル単位に検証→原子的公開する裏流し方式。
-# restart_comfyui.sh は安全な再起動の常駐スクリプト。
+# v0.1.5: PID 1 を supervisord にし、ComfyUI は program として管理下に置く。
+# restart_comfyui.sh は supervisorctl 経由の再起動ラッパー。
+# セッション常駐プログラムは /run/supervisor/session.d/ へ定義を置いて登録する
+# （テンプレート: /opt/supervisor/session-program-template.conf）。
 COPY extra_model_paths.yaml /opt/comfyui/extra_model_paths.yaml
 COPY entrypoint.sh /opt/entrypoint.sh
 COPY localize_models.sh /opt/localize_models.sh
 COPY restart_comfyui.sh /opt/restart_comfyui.sh
+COPY supervisord.conf /etc/supervisor/supervisord.conf
+COPY supervisor-comfyui.conf /etc/supervisor/conf.d/comfyui.conf
+COPY supervisor-session-template.conf /opt/supervisor/session-program-template.conf
 RUN chmod +x /opt/entrypoint.sh /opt/localize_models.sh /opt/restart_comfyui.sh
 
 WORKDIR /opt/comfyui
