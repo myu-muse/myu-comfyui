@@ -30,7 +30,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # ComfyUI の実行に必要な OS パッケージ（現行イメージで不足した分のみ。過剰に入れない）
 # rsync は localize_models.sh（モデル内蔵コピー。v0.1.3 で導入、v0.1.4 で裏流し化）で使用する。
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Acquire::Retries=5 はアーカイブ側の index ダウンロード失敗対策（2026-12-17、
+# v0.1.5 ビルドが apt 層で2回連続 exit 100 になったための堅牢化。パッケージ構成は不変更）。
+RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
       git curl ffmpeg libgl1 libglib2.0-0 rsync \
     && rm -rf /var/lib/apt/lists/*
 
