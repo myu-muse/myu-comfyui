@@ -1,16 +1,33 @@
 #!/bin/bash
 # myu-pipeline イメージのエントリポイント。
-# 1) モデル一式を内蔵ディスクへ寄せる（v0.1.3〜。検証に落ちたら ComfyUI を起動せず止まる）
-# 2) RunPod の SSH を生かす（PUBLIC_KEY 環境変数があれば authorized_keys へ入れ sshd を起動）
+# 1) RunPod の SSH を最初に生かす（PUBLIC_KEY 環境変数があれば authorized_keys へ入れ sshd を起動）
+# 2) モデル一式の内蔵コピーをバックグラウンドで開始する（v0.1.4〜裏流し。
+#    ComfyUI はコピー完了を待たず、揃うまでは Volume 側から読む）
 # 3) ComfyUI をフォアグラウンドで起動する
 # モデル類の正本は /workspace（Network Volume マウント）側。
 # extra_model_paths.yaml は「内蔵 /opt/local-models を先頭、Volume をフォールバック」。
+#
+# v0.1.3 との差分: v0.1.3 は localize（コピー＋検証）が終わるまで sshd も
+# ComfyUI も起動しなかった（初回 probe が banner exchange でタイムアウトした
+# 実績あり）。v0.1.4 では sshd → ComfyUI の順に即起動し、localize は裏で流す。
+# localize の失敗（容量不足・個別ファイルの検証落ち）は ComfyUI を止めない
+# （該当ファイルは Volume 読みのまま残る）。
 set -e
 
-# --- モデル一式の内蔵コピー＋ハッシュ検証（v0.1.3） ---
-# Volume が無い場合は localize_models.sh 側でスキップされる。
-# 検証失敗時は非0終了し、set -e で entrypoint ごと止まる（ログに理由が残る）。
-/opt/localize_models.sh
+# --- RunPod の SSH（v0.1.4: 最初に起動する） ---
+if [ -n "$PUBLIC_KEY" ]; then
+  # ホスト鍵を生成する（RunPod 標準イメージの開始処理を entrypoint が
+  # バイパスするため、鍵が無いと sshd が起動できず SSH 不通になる。
+  # 2026-12-15 初回スモークの不具合修正）
+  ssh-keygen -A
+  mkdir -p /root/.ssh
+  grep -qxF "$PUBLIC_KEY" /root/.ssh/authorized_keys 2>/dev/null || echo "$PUBLIC_KEY" >> /root/.ssh/authorized_keys
+  chmod 700 /root/.ssh
+  chmod 600 /root/.ssh/authorized_keys
+  # ベースイメージ同梱の sshd を起動（既に起動済みなら何もしない）
+  mkdir -p /var/run/sshd
+  pgrep -x sshd >/dev/null 2>&1 || /usr/sbin/sshd || true
+fi
 
 # --- イメージ版 Pod の不足分の自動補完（2026-12-15 rina-poses で手作業対応した2点の恒久化） ---
 # 1) 仕上げ用参照画像（runner_set の SCORE_REF 一式＝pulid-ref-* と src-sae-front.png）を
@@ -27,8 +44,8 @@ fi
 #    extra_model_paths.yaml の insightface 指定だけでは実読み込みが
 #    /opt/comfyui/models/insightface を見に行くケースがあったための恒久策。冪等
 #    （既にリンク済みなら何もしない。実ディレクトリがある場合は空の時だけ置き換える）。
-#    v0.1.3 では localize_models.sh が先に実コピーを作るため、通常このブロックは
-#    何もしない（実コピーが無い場合のフォールバックとして残す）。
+#    v0.1.4 では localize_models.sh がバックグラウンドで実コピーに差し替えるため、
+#    このリンクは「実コピーが揃うまでの Volume フォールバック」として働く。
 if [ -d /workspace/ComfyUI/models/insightface ] && [ ! -L /opt/comfyui/models/insightface ]; then
   if [ -d /opt/comfyui/models/insightface ]; then
     rmdir /opt/comfyui/models/insightface 2>/dev/null || true
@@ -38,19 +55,11 @@ if [ -d /workspace/ComfyUI/models/insightface ] && [ ! -L /opt/comfyui/models/in
   fi
 fi
 
-if [ -n "$PUBLIC_KEY" ]; then
-  # ホスト鍵を生成する（RunPod 標準イメージの開始処理を entrypoint が
-  # バイパスするため、鍵が無いと sshd が起動できず SSH 不通になる。
-  # 2026-12-15 初回スモークの不具合修正）
-  ssh-keygen -A
-  mkdir -p /root/.ssh
-  grep -qxF "$PUBLIC_KEY" /root/.ssh/authorized_keys 2>/dev/null || echo "$PUBLIC_KEY" >> /root/.ssh/authorized_keys
-  chmod 700 /root/.ssh
-  chmod 600 /root/.ssh/authorized_keys
-  # ベースイメージ同梱の sshd を起動（既に起動済みなら何もしない）
-  mkdir -p /var/run/sshd
-  pgrep -x sshd >/dev/null 2>&1 || /usr/sbin/sshd || true
-fi
+# --- モデル一式の内蔵コピー（v0.1.4: バックグラウンドで裏流し） ---
+# ログは [localize ...] プレフィックス＋タイムスタンプ付きで標準出力へ流れる。
+# Volume が無い場合は localize_models.sh 側でスキップされる。
+echo "[entrypoint] starting model localization in background (files publish one by one after hash verification)"
+/opt/localize_models.sh &
 
 cd /opt/comfyui
 # ログは標準出力へ（Volume に書くとクォータ枯渇で生成が全件エラーになった実績があるため、

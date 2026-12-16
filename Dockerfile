@@ -29,7 +29,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
 # ComfyUI の実行に必要な OS パッケージ（現行イメージで不足した分のみ。過剰に入れない）
-# rsync は v0.1.3 の localize_models.sh（モデル内蔵コピー）で使用する。
+# rsync は localize_models.sh（モデル内蔵コピー。v0.1.3 で導入、v0.1.4 で裏流し化）で使用する。
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ffmpeg libgl1 libglib2.0-0 rsync \
     && rm -rf /var/lib/apt/lists/*
@@ -73,7 +73,9 @@ print('IMPORTS_OK torch', torch.__version__, \
 # --- モデル探索パスとエントリポイント ---
 # v0.1.3: extra_model_paths.yaml は「内蔵 /opt/local-models 先頭、Volume フォールバック」。
 # localize_models.sh は entrypoint から呼ばれ、モデル一式の内蔵コピーと
-# ハッシュ検証を行う。restart_comfyui.sh は安全な再起動の常駐スクリプト。
+# ハッシュ検証を行う。v0.1.4 では entrypoint が sshd → ComfyUI を即起動し、
+# localize はバックグラウンドでファイル単位に検証→原子的公開する裏流し方式。
+# restart_comfyui.sh は安全な再起動の常駐スクリプト。
 COPY extra_model_paths.yaml /opt/comfyui/extra_model_paths.yaml
 COPY entrypoint.sh /opt/entrypoint.sh
 COPY localize_models.sh /opt/localize_models.sh
