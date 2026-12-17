@@ -1,5 +1,5 @@
 #!/bin/bash
-# myu-comfyui (v0.1.5): ComfyUI の再起動（イメージ常駐、supervisord 経由）。
+# myu-comfyui (v0.1.6): ComfyUI の再起動（イメージ常駐、supervisord 経由）。
 #
 # v0.1.3〜v0.1.4 の方式（argv パターンを絞った pkill ＋ setsid で自前起動）は
 # 廃止した。理由: entrypoint が ComfyUI を exec で本体プロセスにしていたため、
@@ -16,12 +16,20 @@
 # restart が失敗することがあるため、その場合は start にフォールバックする。
 #
 # 環境変数で差し替え可能（検証用）:
-#   MYU_SUPERVISORCTL  supervisorctl の呼び出し方（既定 "supervisorctl"。
+#   MYU_SUPERVISORCTL  supervisorctl の呼び出し方（既定
+#                      "/opt/venv/bin/supervisorctl" の絶対パス。
+#                      v0.1.5 までは裸の "supervisorctl" で、SSH の
+#                      既定 PATH に /opt/venv/bin が含まれないため
+#                      SSH 越しの実行が失敗した（2026-12-17
+#                      sae-yukimi-onsen で実績。イメージ内の対話
+#                      シェルでは Dockerfile の ENV PATH で通って
+#                      いたため、落ちるのは SSH 経由だけだった）。
 #                      設定ファイルが標準探索パスに無い環境では
-#                      "supervisorctl -c /path/supervisord.conf" の形で渡す）
+#                      "/opt/venv/bin/supervisorctl -c /path/supervisord.conf"
+#                      の形で渡す）
 #   MYU_COMFY_PORT     API の確認先ポート（既定 8188）
 set -u
-CTL=${MYU_SUPERVISORCTL:-supervisorctl}
+CTL=${MYU_SUPERVISORCTL:-/opt/venv/bin/supervisorctl}
 PORT=${MYU_COMFY_PORT:-8188}
 
 log() { echo "[restart-comfyui] $*"; }
@@ -44,5 +52,5 @@ for _ in $(seq 1 60); do
   fi
   sleep 2
 done
-echo "[restart-comfyui] ERROR: ComfyUI did not respond on port $PORT within 120s (check: supervisorctl status / tail comfyui)" >&2
+echo "[restart-comfyui] ERROR: ComfyUI did not respond on port $PORT within 120s (check: /opt/venv/bin/supervisorctl status / tail comfyui)" >&2
 exit 1

@@ -89,6 +89,15 @@ print('IMPORTS_OK torch', torch.__version__, \
 # restart_comfyui.sh は supervisorctl 経由の再起動ラッパー。
 # セッション常駐プログラムは /run/supervisor/session.d/ へ定義を置いて登録する
 # （テンプレート: /opt/supervisor/session-program-template.conf）。
+# v0.1.6: restart_comfyui.sh の supervisorctl 既定を絶対パス化（SSH の既定
+# PATH に /opt/venv/bin が無く裸呼びが落ちた sae-yukimi-onsen の実績への対策）。
+# あわせて配置漏れ対策の第3段: 仕上げスタックの安定部品（finish_server.py、
+# launch_detached.sh、配置ドライバ deploy_manifest.py＋マニフェスト、
+# finish_stack.sh）を /opt/pipeline/ へ同梱する。pipeline/ 配下は
+# pipeline-tools 正本のビルド時スナップショット（sha256 は BUILD_LOG に記録）。
+# セッションごとに変わる設定・ペイロードは従来通りイメージ外に置く。
+# 同梱物はセッション側の検証（finish_stack.sh verify）がイメージ側コピーの
+# ハッシュを正本と突き合わせて担保する（ドリフトしたら検証が赤くなる）。
 COPY extra_model_paths.yaml /opt/comfyui/extra_model_paths.yaml
 COPY entrypoint.sh /opt/entrypoint.sh
 COPY localize_models.sh /opt/localize_models.sh
@@ -96,7 +105,13 @@ COPY restart_comfyui.sh /opt/restart_comfyui.sh
 COPY supervisord.conf /etc/supervisor/supervisord.conf
 COPY supervisor-comfyui.conf /etc/supervisor/conf.d/comfyui.conf
 COPY supervisor-session-template.conf /opt/supervisor/session-program-template.conf
-RUN chmod +x /opt/entrypoint.sh /opt/localize_models.sh /opt/restart_comfyui.sh
+COPY pipeline/finish_server.py /opt/pipeline/finish_server.py
+COPY pipeline/launch_detached.sh /opt/pipeline/launch_detached.sh
+COPY pipeline/deploy_manifest.json /opt/pipeline/deploy_manifest.json
+COPY pipeline/deploy_manifest.py /opt/pipeline/deploy_manifest.py
+COPY pipeline/finish_stack.sh /opt/pipeline/finish_stack.sh
+RUN chmod +x /opt/entrypoint.sh /opt/localize_models.sh /opt/restart_comfyui.sh \
+      /opt/pipeline/launch_detached.sh /opt/pipeline/finish_stack.sh
 
 WORKDIR /opt/comfyui
 EXPOSE 8188 22
