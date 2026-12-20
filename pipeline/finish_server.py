@@ -49,6 +49,46 @@ session (the old flow patched paths per session):
   FINISH_FAKE_RUNNER  path to a python file defining run(job, ctx) ->
                   result dict (or raising). For GPU-less local tests
                   ONLY; when set, runner_set/ComfyUI are never touched.
+  FIN_WARMUP      "0" disables the startup self-warmup entirely
+                  (default: enabled when configured, see below)
+  FIN_WARMUP_JOB_FILE  warmup job spec file
+                  (default <work>/warmup_job.json; same JSON shape as
+                  a queue file: a one-job list or a single job object)
+  FIN_WARMUP_PROBE     probe image path (overrides the spec's "probe"
+                  key; default /workspace/warmup/warmup_probe.png)
+  FIN_WARMUP_PROBE_SHA256   expected sha256 of the probe input; when
+                  set, ALWAYS enforced (a mismatch fails the warmup)
+  FIN_WARMUP_EXPECTED_SHA256  expected sha256 of the warmup output;
+                  when set, enforced; when unset, the warmup runs in
+                  baseline-capture mode (structural checks only, the
+                  output hash is recorded in ready.json for later
+                  pinning -- whether the finishing output is bit-stable
+                  across GPUs/runs is not yet measured, so an
+                  unconditional exact match could fail-fast spuriously)
+
+STARTUP SELF-WARMUP (2026-12-20, panel warmup-simplification review):
+the warmup used to be an operator-written wrapper that ran a probe
+through the finishing path and announced completion by grepping the
+server log for a magic string and writing a warmup_done.json signal
+file -- which the round-1 auto-start then consumed. That chain
+misfired in rp1220-sakura-home (the wrapper's pre-launch cleanup
+deleted the probe, its grep matched anyway, and round 1 started on a
+warmup that had never run). The warmup is now the server's own
+startup step: before the job loop starts, the server copies the fixed
+probe to OUT/base_<name>.png and executes it through the very same
+execute() path as a real job, then declares its own readiness in
+fin_state/ready.json (state warming / ready / failed / disabled,
+started_epoch, probe and output sha256, hash_verified, duration,
+error). The heartbeat carries the same state as "ready_state".
+Finish jobs simply wait: the poll loop does not start until the
+warmup has finished, so no external signal is involved anywhere.
+Failure is fail-fast and loud: ready.json records state=failed and
+the process exits nonzero, leaving the restart policy to the
+supervisor (autorestart=unexpected with bounded retries); a warmup
+is attempted exactly once per process start and never faked. The
+warmup runs only when configured -- a warmup job file exists or
+FIN_WARMUP_PROBE is set -- so unconfigured sessions behave exactly
+as before (ready.json reports state=disabled).
 
 LAUNCH DISCIPLINE (learned 2026-12-15/16, twice): the SSH call that
 launches this server can hang for tens of minutes even when the server
@@ -68,7 +108,7 @@ inherited FDs >= 3 and rewires stdin/stdout/stderr away from the
 caller's channel, so even a sloppy launch cannot keep the pipe alive
 through this process.
 """
-import importlib.util, json, os, shutil, sys, threading, time
+import hashlib, importlib.util, json, os, shutil, sys, threading, time
 from glob import glob  # noqa: F401  (kept for parity with session copies)
 
 WORK = os.environ.get("FIN_WORK_DIR", "/workspace/session")
@@ -90,6 +130,15 @@ FD_HYGIENE = os.environ.get("FIN_FD_HYGIENE", "1") != "0"
 MAX_ATTEMPTS = int(os.environ.get("FIN_MAX_ATTEMPTS", "3"))
 POLL_SEC = float(os.environ.get("FIN_POLL_SEC", "2"))
 HEARTBEAT_SEC = float(os.environ.get("FIN_HEARTBEAT_SEC", "10"))
+# Startup self-warmup (2026-12-20; see the module docstring).
+WARMUP_DISABLED = os.environ.get("FIN_WARMUP", "1") == "0"
+WARMUP_JOB_FILE = os.environ.get(
+    "FIN_WARMUP_JOB_FILE", os.path.join(WORK, "warmup_job.json"))
+WARMUP_PROBE_ENV = os.environ.get("FIN_WARMUP_PROBE")
+WARMUP_PROBE_SHA256 = os.environ.get("FIN_WARMUP_PROBE_SHA256")
+WARMUP_EXPECTED_SHA256 = os.environ.get("FIN_WARMUP_EXPECTED_SHA256")
+DEFAULT_WARMUP_PROBE = "/workspace/warmup/warmup_probe.png"
+READY_PATH = os.path.join(STATE, "ready.json")
 
 for d in (QUEUE, PROCESSING, DONE, FAILED, QUARANTINE, STATE, OUT, FINAL):
     os.makedirs(d, exist_ok=True)
@@ -162,12 +211,21 @@ def read_state(job_id):
         return None
 
 
+# The server's own readiness declaration (2026-12-20): "starting"
+# until the startup warmup resolves it to warming / ready / failed /
+# disabled. Mirrored into every heartbeat and into fin_state/
+# ready.json, which is the ONLY channel the orchestrator consults --
+# nobody greps this server's log to guess its state anymore.
+_ready_state = "starting"
+
+
 def heartbeat_loop():
     while True:
         try:
             atomic_write_json(os.path.join(STATE, "heartbeat.json"),
                               {"epoch": now(), "pid": os.getpid(),
-                               "server": "finish_server"})
+                               "server": "finish_server",
+                               "ready_state": _ready_state})
         except Exception:
             pass
         time.sleep(HEARTBEAT_SEC)
@@ -281,6 +339,159 @@ def execute(job, job_path, stage_cb=None):
     if FAKE_RUNNER:
         return run_fake(job, job_path, stage_cb)
     return run_real(job, job_path, stage_cb)
+
+
+# ---------------------------------------------------------------------------
+# Startup self-warmup (2026-12-20): the server warms ITSELF. See the
+# module docstring for the design and the failure contract.
+# ---------------------------------------------------------------------------
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def png_dimensions(path):
+    """(width, height) from the PNG IHDR, or None when the file is not
+    a PNG. Header-only parse: no imaging library needed."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(33)
+    except OSError:
+        return None
+    if len(head) < 29 or head[:8] != b"\x89PNG\r\n\x1a\n" \
+            or head[12:16] != b"IHDR":
+        return None
+    return (int.from_bytes(head[16:20], "big"),
+            int.from_bytes(head[20:24], "big"))
+
+
+def write_ready(**fields):
+    global _ready_state
+    rec = {"server": "finish_server", "updated_epoch": now()}
+    rec.update(fields)
+    if "state" in fields:
+        _ready_state = fields["state"]
+    atomic_write_json(READY_PATH, rec)
+    return rec
+
+
+def warmup_configured():
+    """The warmup runs only when the session opted in: a warmup job
+    spec file exists, or a probe path was given by environment. With
+    neither, the server behaves exactly as it did before the warmup
+    existed (and says so in ready.json)."""
+    if WARMUP_DISABLED:
+        return False
+    return os.path.exists(WARMUP_JOB_FILE) or bool(WARMUP_PROBE_ENV)
+
+
+def run_warmup():
+    """Run the startup warmup once, synchronously, before the job
+    loop. Returns True when the server may serve jobs (ready or
+    disabled); on failure it records state=failed in ready.json and
+    returns False -- the caller exits nonzero (fail-fast; the
+    supervisor's bounded restart policy owns any retry)."""
+    if WARMUP_DISABLED:
+        write_ready(state="disabled", reason="FIN_WARMUP=0")
+        print("FIN_WARMUP_DISABLED", "env", flush=True)
+        return True
+    if not warmup_configured():
+        write_ready(state="disabled",
+                    reason="no warmup configured (no warmup job file, "
+                           "FIN_WARMUP_PROBE unset)")
+        print("FIN_WARMUP_DISABLED", "unconfigured", flush=True)
+        return True
+    started = now()
+    base_rec = {"started_epoch": started}
+
+    def fail(msg, **extra):
+        rec = {**base_rec, "state": "failed", "error": msg,
+               "finished_epoch": now(),
+               "duration_sec": round(now() - started, 1)}
+        rec.update(extra)
+        write_ready(**rec)
+        print("FIN_WARMUP_FAILED", msg, flush=True)
+        return False
+
+    job = None
+    if os.path.exists(WARMUP_JOB_FILE):
+        job, err = validate_and_load(WARMUP_JOB_FILE)
+        if job is None:
+            return fail(f"warmup job file unusable: {err}")
+    if job is None:
+        job = {"name": "warmup_probe", "faces": []}
+    name = job.get("name") or "warmup_probe"
+    job["name"] = name
+    probe = WARMUP_PROBE_ENV or job.get("probe") or DEFAULT_WARMUP_PROBE
+    base_rec.update({"job": name, "probe": probe})
+    write_ready(state="warming", **base_rec)
+    print("FIN_WARMUP_START", name, probe, flush=True)
+    if not os.path.exists(probe):
+        return fail(f"probe not found: {probe}")
+    try:
+        probe_sha = sha256_file(probe)
+    except OSError as e:
+        return fail(f"probe unreadable: {e}")
+    base_rec["probe_sha256"] = probe_sha
+    probe_verified = None
+    if WARMUP_PROBE_SHA256:
+        probe_verified = (probe_sha == WARMUP_PROBE_SHA256.lower())
+        base_rec["probe_hash_verified"] = probe_verified
+        if not probe_verified:
+            return fail("probe sha256 mismatch: expected "
+                        f"{WARMUP_PROBE_SHA256.lower()}, got {probe_sha}",
+                        **{"probe_sha256": probe_sha})
+    probe_dims = png_dimensions(probe)
+    if probe_dims is None:
+        return fail("probe is not a PNG (dimensions unknown)")
+    # The finishing path reads its input from OUT/base_<name>.png --
+    # stage the probe exactly where a real job's base would sit.
+    try:
+        shutil.copyfile(probe, os.path.join(OUT, f"base_{name}.png"))
+    except OSError as e:
+        return fail(f"probe staging failed: {e}")
+    runtime_job = os.path.join(STATE, "warmup_job_runtime.json")
+    with open(runtime_job, "w") as f:
+        json.dump([job], f, indent=1)
+    try:
+        result = execute(job, runtime_job)
+    except Exception as e:
+        return fail(f"warmup execution raised: {e}")
+    if isinstance(result, dict) and result.get("status") not in (
+            None, "success"):
+        return fail(f"warmup job status={result.get('status')!r}")
+    out_path = os.path.join(FINAL, f"final_{name}.png")
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        return fail(f"warmup output missing or empty: {out_path}")
+    out_dims = png_dimensions(out_path)
+    if out_dims is None:
+        return fail("warmup output is not a PNG")
+    exp_dims = (round(probe_dims[0] * 1.5), round(probe_dims[1] * 1.5))
+    if abs(out_dims[0] - exp_dims[0]) > 1 or \
+            abs(out_dims[1] - exp_dims[1]) > 1:
+        return fail(f"warmup output dimensions {out_dims} != probe "
+                    f"x1.5 {exp_dims}")
+    out_sha = sha256_file(out_path)
+    output_verified = None
+    if WARMUP_EXPECTED_SHA256:
+        output_verified = (out_sha == WARMUP_EXPECTED_SHA256.lower())
+        if not output_verified:
+            return fail("warmup output sha256 mismatch: expected "
+                        f"{WARMUP_EXPECTED_SHA256.lower()}, got {out_sha}",
+                        output=out_path, output_sha256=out_sha)
+    base_rec["output_hash_verified"] = output_verified
+    write_ready(state="ready", **base_rec,
+                finished_epoch=now(),
+                duration_sec=round(now() - started, 1),
+                output=out_path, output_sha256=out_sha,
+                output_dimensions=list(out_dims),
+                hash_verified=bool(output_verified))
+    print("FIN_WARMUP_READY", name, f"{now() - started:.1f}s",
+          flush=True)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +712,14 @@ def main():
         print("FIN_SERVER_ALREADY_RUNNING", now(), flush=True)
         sys.exit(3)
     recover_processing()
+    # Startup self-warmup (2026-12-20): synchronous, before the job
+    # loop, so queued jobs simply wait inside the server until the
+    # finishing path is proven -- no external signal file anywhere.
+    # A failed warmup is a failed start: ready.json already records
+    # state=failed and the process exits nonzero for the supervisor's
+    # bounded restart policy.
+    if not run_warmup():
+        sys.exit(1)
     print("FIN_SERVER_READY", now(), flush=True)
     while True:
         files = queue_files()
