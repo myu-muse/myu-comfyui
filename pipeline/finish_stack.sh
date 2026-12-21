@@ -36,6 +36,11 @@
 #   finish_stack.sh <session_dir> status
 #   finish_stack.sh <session_dir> stop
 #   finish_stack.sh <session_dir> render-conf   (print the .conf, no Pod)
+#   finish_stack.sh <session_dir> render-timer-conf
+#                               (print the Pod-side self-termination
+#                               timer's .conf, no Pod; start places and
+#                               starts BOTH supervisor programs in
+#                               supervisor mode, 2026-12-21)
 #   finish_stack.sh <session_dir> deploy        (idempotently place
 #                               everything deploy_manifest.json declares:
 #                               local shims + Pod-side files; see
@@ -109,7 +114,7 @@ TOOLS="$(cd "$(dirname "$0")" && pwd)"
 # verified (the double guard; deploy_manifest.py cross-checks it
 # against deploy_manifest.json on start/deploy/verify). Keep this in
 # sync with reality on THIS side; a mismatch is supposed to be loud.
-STACK_REQUIRED_IDS="finish_server_py launch_detached_sh supervisor_conf runner_set_py finish_server_service shim_podscp shim_podscp_get shim_podssh stream_config image_deploy_manifest image_deploy_driver image_finish_stack"
+STACK_REQUIRED_IDS="finish_server_py launch_detached_sh supervisor_conf runner_set_py finish_server_service shim_podscp shim_podscp_get shim_podssh stream_config image_deploy_manifest image_deploy_driver image_finish_stack pod_selftimer_py supervisor_conf_timer selftimer_service"
 
 err() { echo "${PROG}: ERROR: $*" >&2; }
 die2() { err "$*"; exit 2; }
@@ -132,9 +137,9 @@ for a in "$@"; do
   _prev="$a"
 done
 case "$MODE_CMD" in
-  start|status|stop|render-conf|deploy|verify) : ;;
+  start|status|stop|render-conf|render-timer-conf|deploy|verify) : ;;
   --mode|--mode=*) MODE_CMD="start" ;;
-  *) die2 "unknown command: $MODE_CMD (expected start|status|stop|render-conf|deploy|verify)" ;;
+  *) die2 "unknown command: $MODE_CMD (expected start|status|stop|render-conf|render-timer-conf|deploy|verify)" ;;
 esac
 case "$STACK_MODE" in
   supervisor|detached) : ;;
@@ -233,8 +238,19 @@ render_conf() {
   python3 "$TOOLS/deploy_manifest.py" "$SESSION_DIR" render-conf
 }
 
+# The Pod-side self-termination timer's conf, from the manifest's
+# supervisor_program_timer section (2026-12-21).
+render_timer_conf() {
+  python3 "$TOOLS/deploy_manifest.py" "$SESSION_DIR" render-timer-conf
+}
+
 if [ "$MODE_CMD" = "render-conf" ]; then
   render_conf || die2 "render-conf failed (deploy_manifest.py)"
+  exit 0
+fi
+
+if [ "$MODE_CMD" = "render-timer-conf" ]; then
+  render_timer_conf || die2 "render-timer-conf failed (deploy_manifest.py)"
   exit 0
 fi
 
@@ -284,6 +300,58 @@ pod_start_supervisor() {
     || die1 "failed to deploy finish_server supervisor conf (pod_transfer.sh)"
   run_ssh "$FIN_SUPERVISORCTL reread; $FIN_SUPERVISORCTL update" >/dev/null 2>&1 || true
   run_ssh "$FIN_SUPERVISORCTL start finish_server" >/dev/null 2>&1 || true
+}
+
+# ------------------------------------------------- selftimer start
+# The Pod-side self-termination timer (2026-12-21): the last-resort
+# backstop that fires only when the whole local side is gone. It is
+# a supervisor program like the finish server; its conf is rendered
+# from the manifest's supervisor_program_timer section. Started
+# AFTER the finish server's heartbeat is confirmed; its own state
+# file (selftimer/state.json, rewritten every poll cycle) is the
+# liveness proof, mirroring the finish server's heartbeat rule.
+selftimer_epoch() {
+  local out
+  out="$(run_ssh "cat $FIN_WORK_DIR/selftimer/state.json" 20 2>/dev/null)" || return 1
+  printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    print(d.get("updated_epoch") or d.get("epoch") or "")
+except Exception:
+    pass'
+}
+
+selftimer_fresh() {
+  local ep now
+  ep="$(selftimer_epoch)" || return 1
+  [ -n "$ep" ] || return 1
+  now="$(date +%s)"
+  python3 -c "
+import sys
+sys.exit(0 if 0 <= ($now - float('$ep')) <= 60 else 1)" 2>/dev/null
+}
+
+wait_selftimer() {
+  local waited=0
+  while [ "$waited" -lt "$HEARTBEAT_WAIT_SEC" ]; do
+    if selftimer_fresh; then return 0; fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  return 1
+}
+
+pod_start_selftimer() {
+  local conf_local="$SESSION_DIR/work/pod_selftimer_supervisor.conf"
+  mkdir -p "$SESSION_DIR/work"
+  render_timer_conf > "$conf_local" || die1 "render-timer-conf failed; selftimer conf not deployed"
+  echo "${PROG}: deploying supervisor conf -> /run/supervisor/session.d/pod_selftimer.conf"
+  POD_TRANSFER_CONFIG="$CONFIG" "$TRANSFER" put "$conf_local" \
+    /run/supervisor/session.d/pod_selftimer.conf \
+    || die1 "failed to deploy pod_selftimer supervisor conf (pod_transfer.sh)"
+  run_ssh "$FIN_SUPERVISORCTL reread; $FIN_SUPERVISORCTL update" >/dev/null 2>&1 || true
+  run_ssh "$FIN_SUPERVISORCTL start pod_selftimer" >/dev/null 2>&1 || true
 }
 
 pod_start_detached() {
@@ -369,6 +437,21 @@ case "$MODE_CMD" in
         die1 "finish_server heartbeat not confirmed within ${HEARTBEAT_WAIT_SEC}s -- stack NOT started; diagnose at setup time, not mid-session"
       fi
     fi
+    timer_state="skipped_detached"
+    if [ "$STACK_MODE" = "supervisor" ]; then
+      timer_state="started"
+      if selftimer_fresh; then
+        timer_state="already_running"
+        echo "${PROG}: pod_selftimer state already fresh; not relaunching"
+      else
+        pod_start_selftimer
+        if wait_selftimer; then
+          echo "${PROG}: pod_selftimer is up (state confirmed)"
+        else
+          die1 "pod_selftimer state not confirmed within ${HEARTBEAT_WAIT_SEC}s -- stack NOT started; diagnose at setup time, not mid-session"
+        fi
+      fi
+    fi
     orch_state="started"
     orch_out="$("$ORCH_SERVICE" "$SESSION_DIR" 2>&1)" || die1 "orchestrator_service.sh failed: $orch_out"
     printf '%s\n' "$orch_out"
@@ -387,14 +470,23 @@ case "$MODE_CMD" in
     if ! wait_unit_active "$CLOSE_SERVICE"; then
       die1 "close executor unit did not come up active"
     fi
-    echo "FINISH_STACK_RESULT {\"finish_server\": \"$fin_state\", \"orchestrator\": \"$orch_state\", \"close_executor\": \"$close_state\", \"mode\": \"$STACK_MODE\"}"
+    echo "FINISH_STACK_RESULT {\"finish_server\": \"$fin_state\", \"selftimer\": \"$timer_state\", \"orchestrator\": \"$orch_state\", \"close_executor\": \"$close_state\", \"mode\": \"$STACK_MODE\"}"
     ;;
   status)
     ps="$(pod_status)"
     hb="stale"; heartbeat_fresh && hb="fresh"
+    ts="unknown"
+    if [ "$STACK_MODE" = "supervisor" ]; then
+      tout="$(run_ssh "$FIN_SUPERVISORCTL status pod_selftimer" 30 2>/dev/null)"
+      case "$tout" in
+        *RUNNING*) ts="running" ;;
+        *STOPPED*|*"Not started"*|*FATAL*) ts="stopped" ;;
+        *) ts="unknown" ;;
+      esac
+    fi
     os="inactive"; orch_status_active && os="active"
     cs="inactive"; unit_active "$CLOSE_SERVICE" && cs="active"
-    echo "FINISH_STACK_RESULT {\"finish_server\": \"$ps\", \"heartbeat\": \"$hb\", \"orchestrator\": \"$os\", \"close_executor\": \"$cs\", \"mode\": \"$STACK_MODE\"}"
+    echo "FINISH_STACK_RESULT {\"finish_server\": \"$ps\", \"heartbeat\": \"$hb\", \"selftimer\": \"$ts\", \"orchestrator\": \"$os\", \"close_executor\": \"$cs\", \"mode\": \"$STACK_MODE\"}"
     if [ "$ps" = "running" ] && [ "$hb" = "fresh" ] && [ "$os" = "active" ]; then
       exit 0
     fi
@@ -402,8 +494,9 @@ case "$MODE_CMD" in
     ;;
   stop)
     if [ "$STACK_MODE" = "supervisor" ]; then
+      run_ssh "$FIN_SUPERVISORCTL stop pod_selftimer" >/dev/null 2>&1 || true
       run_ssh "$FIN_SUPERVISORCTL stop finish_server" >/dev/null 2>&1 || true
-      echo "${PROG}: finish_server stop requested (supervisor)"
+      echo "${PROG}: finish_server + pod_selftimer stop requested (supervisor)"
     else
       echo "${PROG}: detached mode has no stop handle; finish_server ends with the Pod (Terminate)"
     fi

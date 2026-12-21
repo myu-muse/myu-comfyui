@@ -35,6 +35,12 @@ it is not a standalone entry point of its own:
       byte-identical to the legacy template render for the same
       values (test-pinned); only comment lines differ.
 
+  deploy_manifest.py <session> render-timer-conf
+      Same for the Pod-side self-termination timer (2026-12-21):
+      rendered from the manifest's supervisor_program_timer
+      section. finish_stack.sh start places both confs and starts
+      both programs (supervisor mode).
+
 STAGE 3 (v0.1.6 image, 2026-12-17): the stable components
 (finish_server.py, launch_detached.sh, and the deploy tooling
 itself) are bundled into the image at /opt/pipeline/ and declared
@@ -205,6 +211,33 @@ class Ctx:
                 or (work + "/fin_queue" if work else ""),
             "__FIN_RUNNER_SET__": self.fin_runner_set,
         }
+        # Pod-side self-termination timer (2026-12-21): a second
+        # supervisor program, rendered from the manifest's
+        # supervisor_program_timer section. The script itself is a
+        # per-session deployed file (not image-bundled), so a tools
+        # update reaches the next session without an image rebuild.
+        self.selftimer_path = pod.get("selftimer_path") \
+            or (work + "/pod_selftimer.py" if work else "")
+        self.timer_values = {
+            "__TIMER_PYTHON__": pod.get("fin_python")
+                or pod.get("venv_python") or "python3",
+            "__TIMER_SCRIPT_PATH__": self.selftimer_path,
+            "__TIMER_WORK_DIR__": work,
+            "__TIMER_DIR__": (work + "/selftimer") if work else "",
+            "__TIMER_FIN_LOG__": pod.get("fin_log")
+                or (work + "_out/fin_log.jsonl" if work else ""),
+            "__TIMER_FIN_STATE_DIR__": (work + "/fin_state")
+                if work else "",
+            "__TIMER_OUT_DIR__": pod.get("remote_out")
+                or (work + "_out" if work else ""),
+            "__TIMER_FINAL_DIR__": pod.get("remote_final_dir")
+                or (work + "_final" if work else ""),
+        }
+
+    def values_for_section(self, section):
+        if section == "supervisor_program_timer":
+            return self.timer_values
+        return self.fin_values
 
     def dest_for(self, item):
         if item.get("source_kind") == "image":
@@ -218,6 +251,8 @@ class Ctx:
             return self.fin_runner_set
         if key == "launch_detached_path":
             return self.launch_detached_path
+        if key == "selftimer_path":
+            return self.selftimer_path
         default = (item.get("dest_default") or "").replace("{work}", self.work)
         return self.pod.get(key) or default
 
@@ -306,17 +341,18 @@ def shim_content(kind, ctx):
     raise ValueError(f"unknown shim kind: {kind}")
 
 
-def generate_conf(man, values):
-    """Render the supervisor conf from the manifest's
-    supervisor_program section (stage 3: the manifest is the single
-    source of the program definition; the hand-written .tmpl file
-    was retired). The [program] section this emits is byte-identical
-    to the legacy template render for the same values -- only the
-    comment header differs (test-pinned in test_deploy_manifest.py).
-    Placeholder substitution is the same plain replacement the
-    template used (__KEY__ tokens; % would collide with supervisord's
-    own format syntax)."""
-    prog = man["supervisor_program"]
+def generate_conf(man, values, section="supervisor_program"):
+    """Render a supervisor conf from one of the manifest's
+    supervisor_program* sections (stage 3: the manifest is the single
+    source of the program definitions; the hand-written .tmpl file
+    was retired). The [program] section this emits for
+    supervisor_program is byte-identical to the legacy template
+    render for the same values -- only the comment header differs
+    (test-pinned in test_deploy_manifest.py). Placeholder
+    substitution is the same plain replacement the template used
+    (__KEY__ tokens; % would collide with supervisord's own format
+    syntax)."""
+    prog = man[section]
     lines = []
     for c in prog.get("comment") or []:
         lines.append("; " + c if c else ";")
@@ -332,6 +368,11 @@ def generate_conf(man, values):
 
 def render_conf(ctx, man):
     return generate_conf(man, ctx.fin_values)
+
+
+def render_timer_conf(ctx, man):
+    return generate_conf(man, ctx.timer_values,
+                         "supervisor_program_timer")
 
 
 # ------------------------------------------------------------------ deploy
@@ -388,9 +429,11 @@ def do_deploy(ctx, man, mode):
                 continue
             results[iid] = "placed"
         elif item.get("source_generator"):
-            want = render_conf(ctx, man)
-            local_copy = os.path.join(ctx.work_dir,
-                                      "finish_server_supervisor.conf")
+            gen = item["source_generator"]
+            want = generate_conf(man, ctx.values_for_section(gen), gen)
+            prog_name = (man.get(gen) or {}).get("name") or "program"
+            local_copy = os.path.join(
+                ctx.work_dir, f"{prog_name}_supervisor.conf")
             os.makedirs(ctx.work_dir, exist_ok=True)
             atomic_write(local_copy, want.encode())
             if remote.cat(dest) == want:
@@ -465,16 +508,23 @@ def do_verify(ctx, man, mode):
             if content is None:
                 chk(iid, False, f"not present: {dest}")
             else:
-                ok = "[program:finish_server]" in content \
-                    and ctx.fin_server_path in content \
+                gen = item.get("source_generator") \
+                    or "supervisor_program"
+                prog_name = (man.get(gen) or {}).get("name") \
+                    or "finish_server"
+                ok = f"[program:{prog_name}]" in content \
                     and "__" not in content
+                if gen == "supervisor_program":
+                    ok = ok and ctx.fin_server_path in content
                 chk(iid, ok, "structure mismatch" if not ok else "")
 
     # Pod services: functional liveness via the server's own heartbeat.
     for item in man.get("pod_services") or []:
         iid = item["id"]
         if item.get("verify") == "heartbeat":
-            hb_path = f"{ctx.work}/fin_state/heartbeat.json"
+            hb_path = (item.get("heartbeat_path")
+                       or "{work}/fin_state/heartbeat.json") \
+                .replace("{work}", ctx.work)
             raw = remote.cat(hb_path)
             epoch = None
             if raw:
@@ -505,9 +555,11 @@ def do_verify(ctx, man, mode):
 def main(argv):
     if len(argv) < 3 or argv[2] not in ("deploy", "verify",
                                         "check-consistency",
-                                        "render-conf"):
+                                        "render-conf",
+                                        "render-timer-conf"):
         print("usage: deploy_manifest.py <session_dir> "
-              "deploy|verify|check-consistency|render-conf "
+              "deploy|verify|check-consistency|render-conf|"
+              "render-timer-conf "
               "[--mode supervisor|detached]",
               file=sys.stderr)
         return 2
@@ -547,6 +599,9 @@ def main(argv):
         # Pure rendering from the manifest + config values; no Pod
         # I/O, so neither ssh_dest nor remote_session is required.
         sys.stdout.write(render_conf(ctx, man))
+        return 0
+    if cmd == "render-timer-conf":
+        sys.stdout.write(render_timer_conf(ctx, man))
         return 0
     if not ctx.work or not ctx.ssh_dest:
         print("deploy_manifest: stream_config pod.remote_session and "
