@@ -1,1 +1,389 @@
-{"about": "Deployment manifest for the resident finishing stack (2026-12-17, placement-omission countermeasures stages 1+2; stage 3 = image bundling landed with the v0.1.6 image, 2026-12-17). Panel review: Gemini/Groq/OpenRouter, ~/workspace/runpod-tests/panel-placement-review-20261217/. This file is the canonical declaration of WHAT must be placed -- or, since v0.1.6, image-bundled and verified -- for a session's finishing stack to work. It holds no per-session values and no secrets: session specifics (paths, ssh destination) come from the session's stream_config.json, and secret material is only ever referenced by path (e.g. pod.ssh_identity), never copied here. finish_stack.sh carries its own required-id list (STACK_REQUIRED_IDS) and refuses to start/deploy/verify when this manifest does not cover it (the double guard against manifest leaks/staleness). Placement is performed by finish_stack.sh deploy (deploy_manifest.py); verification is finish_stack.sh verify, an extension of the preflight idea on the finish side (close_session.py --preflight remains the close side's). STAGE 3 (v0.1.6): the stable components (finish_server.py, launch_detached.sh, and the deploy tooling itself: this manifest, deploy_manifest.py, finish_stack.sh) are bundled into the image at /opt/pipeline/ and are VERIFY-ONLY here -- deploy no longer transfers them, and a hash drift between the Pod's image copies and the pipeline-tools canonicals fails verification loudly (the fix is an image rebuild, not a re-transfer). The supervisor session.d conf is GENERATED from this manifest's supervisor_program section by deploy_manifest.py; the former hand-written finish_server_supervisor.conf.tmpl was retired as a source (generator output is section-identical to the legacy template render; only comment lines differ). Per-session values and payloads stay outside the image. 2026-12-21: the Pod-side self-termination timer (pod_selftimer.py + its supervisor program, rendered from supervisor_program_timer) joined the manifest as per-session deployed items (not image-bundled); see pod_selftimer.py and pipeline-tools/README.md.", "config_required_keys": {"pod": ["remote_session", "ssh_dest", "work_dir", "remote_out", "remote_final_dir", "fin_queue_dir", "fin_log", "runner", "venv_python", "base_payload_pattern", "finish_job_template"], "top_level": ["backend", "scenes"]}, "local_files": [{"executable": true, "generated": "podscp_put", "id": "shim_podscp", "note": "Delegation shim backends.PodBackend calls at finish-enqueue time. The sae-yukimi-onsen omission (2026-12-17): phase 1 forgot to create the shims and the orchestrator died on the first verdict. Content is generated deterministically from the session dir + this tools dir.", "rel_path": "podscp.sh", "verify": "content"}, {"executable": true, "generated": "podscp_get", "id": "shim_podscp_get", "rel_path": "podscp_get.sh", "verify": "content"}, {"executable": true, "generated": "podssh", "id": "shim_podssh", "note": "Thin ssh shim with the session's connection parameters rendered from stream_config's pod block (dest/port/identity/proxy). Hand-writing it per session is prohibited in principle (runbook); the generator is the canonical writer.", "rel_path": "podssh.sh", "verify": "content"}, {"id": "stream_config", "note": "The session's stream_config.json itself: must parse and carry every key the orchestrator / finish_stack / close executor read. Keys are listed under config_required_keys.", "rel_path": null, "verify": "config_keys"}], "pod_files": [{"deploy": false, "executable": false, "id": "finish_server_py", "image_path": "/opt/pipeline/finish_server.py", "note": "IMAGE-BUNDLED since v0.1.6 (stage 3): the image carries the canonical finish_server.py at /opt/pipeline/finish_server.py and the supervisor conf's FIN_SERVER_PATH defaults to that path. deploy no longer transfers it (the ayaka-onsen-duo omission -- conf pointed at a path nobody had transferred -- is now impossible by construction: the file exists in the image or the Pod is on the wrong image). verify hashes the IMAGE copy against the pipeline-tools canonical; drift means the local tools changed after the image build -> rebuild the image. A session may still override pod.fin_server_path, but the file at an override path is then the session's own responsibility (the heartbeat check catches a missing file at start).", "source_kind": "image", "source_tools_file": "finish_server.py", "verify": "sha256"}, {"deploy": false, "executable": true, "id": "launch_detached_sh", "image_path": "/opt/pipeline/launch_detached.sh", "note": "IMAGE-BUNDLED since v0.1.6 (stage 3): launcher for --mode detached (pre-v0.1.5 images). finish_stack's LAUNCH_DETACHED_PATH defaults to the image path; verify hashes the image copy.", "source_kind": "image", "source_tools_file": "launch_detached.sh", "verify": "sha256"}, {"deploy": true, "dest_literal": "/run/supervisor/session.d/finish_server.conf", "executable": false, "id": "supervisor_conf", "modes": ["supervisor"], "note": "GENERATED from this manifest's supervisor_program section by deploy_manifest.py (stage 3, v0.1.6): the former hand-written finish_server_supervisor.conf.tmpl was retired as a source to end the dual management (template + manifest structure check). The generator's [program] section is byte-identical to the legacy template render for the same values (equivalence is test-pinned; only comment lines differ). verify checks structure (program header + the configured finish_server.py command), not byte equality, so a re-render at start time can never false-fail.", "source_generator": "supervisor_program", "verify": "structure"}, {"deploy": false, "dest_config_key": "fin_runner_set", "dest_default": "{work}/runner_set.py", "executable": false, "id": "runner_set_py", "source_kind": "pod_local", "source_note": "Created on the Pod during setup (runbook section 4): copied from the Pod-side myufinal set and patched per session. It is NOT shipped from pipeline-tools, so deploy cannot place it; verify only checks presence at the configured path.", "verify": "exists"}, {"deploy": false, "executable": false, "id": "image_deploy_manifest", "image_path": "/opt/pipeline/deploy_manifest.json", "note": "IMAGE-BUNDLED since v0.1.6 (stage 3): a snapshot of this manifest travels with the image so the Pod carries the exact declaration its tooling was built with. verify hashes the image snapshot against the live local manifest; drift means the manifest changed after the image build -> rebuild the image.", "source_kind": "image", "source_tools_file": "deploy_manifest.json", "verify": "sha256"}, {"deploy": false, "executable": false, "id": "image_deploy_driver", "image_path": "/opt/pipeline/deploy_manifest.py", "note": "IMAGE-BUNDLED since v0.1.6 (stage 3): the deploy driver / verifier itself, snapshotted into the image. verify hashes the image copy against the pipeline-tools canonical.", "source_kind": "image", "source_tools_file": "deploy_manifest.py", "verify": "sha256"}, {"deploy": false, "executable": true, "id": "image_finish_stack", "image_path": "/opt/pipeline/finish_stack.sh", "note": "IMAGE-BUNDLED since v0.1.6 (stage 3): the stack launcher, snapshotted into the image. verify hashes the image copy against the pipeline-tools canonical.", "source_kind": "image", "source_tools_file": "finish_stack.sh", "verify": "sha256"}, {"deploy": true, "dest_config_key": "selftimer_path", "dest_default": "{work}/pod_selftimer.py", "executable": true, "id": "pod_selftimer_py", "note": "Pod-side self-termination timer (2026-12-21, panel pod-timer review). DEPLOYED per session (transferred + sha256-verified like the generated confs), NOT image-bundled: the timer is new and still earning trust, and a tools update should reach the next session without an image rebuild. It is the LAST-resort backstop that fires only when the whole local side (VM, orchestrator, zombie guard) is gone; see pod_selftimer.py's docstring for the confirmed spec (deadline = estimate x 2.0, floor estimate + 15 min, retry extensions, Pod-internal progress as the firing yardstick, staged firing: stop work + preserve state, then self-terminate via the Pod-scoped injected key only -- the account API key is never placed on the Pod). Whether the injected key may actually terminate is UNVERIFIED until the next production session checks runpodctl on a real Pod.", "source_tools_file": "pod_selftimer.py", "verify": "sha256"}, {"deploy": true, "dest_literal": "/run/supervisor/session.d/pod_selftimer.conf", "executable": false, "id": "supervisor_conf_timer", "modes": ["supervisor"], "note": "GENERATED from this manifest's supervisor_program_timer section by deploy_manifest.py (same mechanism as supervisor_conf). Placed by deploy and re-rendered + re-placed by finish_stack.sh start, which also starts the pod_selftimer program. verify checks structure (program header + no unrendered placeholders).", "source_generator": "supervisor_program_timer", "verify": "structure"}], "pod_services": [{"id": "finish_server_service", "max_age_sec": 20, "note": "Functional liveness, not process existence: the server refreshes fin_state/heartbeat.json itself, so a live-but-wedged process with a stale heartbeat FAILS verification.", "verify": "heartbeat"}, {"heartbeat_path": "{work}/selftimer/state.json", "id": "selftimer_service", "max_age_sec": 60, "note": "Functional liveness of the Pod-side self-termination timer: pod_selftimer.py rewrites selftimer/state.json (updated_epoch) on every poll cycle (~20s), so a live-but-wedged timer with a stale state file FAILS verification, same discipline as the finish server's heartbeat.", "verify": "heartbeat"}], "supervisor_program": {"comment": ["finish_server.conf -- pipeline-tools の配置マニフェスト", "（deploy_manifest.json の supervisor_program 節）から生成される。", "生成は deploy_manifest.py（finish_stack.sh deploy / render-conf）が", "stream_config.json の pod ブロックの値を埋めて行い、配置先は", "/run/supervisor/session.d/finish_server.conf。生成された .conf を", "Pod 上で直接編集しない（再生成で上書きされる）。", "", "設計上の約束（イメージ同梱の session-program-template.conf と同一）:", "- autostart=false: Pod 起動時に勝手に走らない。開始は finish_stack.sh", "  の supervisorctl start による明示操作。", "- autorestart=unexpected（2026-12-20 変更）: 仕上げサーバーの", "  起動時自己温めが fail-fast（異常終了）で失敗を知らせる設計に", "  なったため、異常終了時のみ監督が再起動する。startsecs=180 で", "  「起動直後の即死」を起動失敗として数え、startretries=3 で", "  再起動は有界（無限ループで Pod を回し続けない）。正常終了", "  （exit 0）では再起動しない。従来の autorestart=false は", "  「落ちたら heartbeat 途絶として見張り／締め側が気づく方がよい」", "  という 2026-12-17 の判断だったが、温めの自己完結化（文殊相談", "  2026-12-20）で失敗の検知は ready.json＋オーケストレータ監視＋", "  アラートが担う形に変わったため、意図的に置き換えた。", "  気づく方がよい（自動で起き直すと失敗が見えなくなる）。", "- stopasgroup/killasgroup=true: 停止時に子プロセス群ごと終わらせる。", "- ログは /tmp（Volume はクォータ枯渇の実績があるため書かない）。"], "fields": [["command", "__FIN_PYTHON__ __FIN_SERVER_PATH__"], ["directory", "__FIN_WORK_DIR__"], ["environment", "FIN_WORK_DIR=\"__FIN_WORK_DIR__\",FIN_OUT_DIR=\"__FIN_OUT_DIR__\",FIN_FINAL_DIR=\"__FIN_FINAL_DIR__\",FIN_QUEUE_DIR=\"__FIN_QUEUE_DIR__\",FIN_RUNNER_SET=\"__FIN_RUNNER_SET__\""], ["autostart", "false"], ["autorestart", "unexpected"], ["startsecs", "180"], ["startretries", "3"], ["stopsignal", "TERM"], ["stopwaitsecs", "15"], ["stopasgroup", "true"], ["killasgroup", "true"], ["stdout_logfile", "/tmp/finish_server.log"], ["stdout_logfile_maxbytes", "0"], ["redirect_stderr", "true"]], "name": "finish_server"}, "supervisor_program_timer": {"comment": ["pod_selftimer.conf -- pipeline-tools の配置マニフェスト", "（deploy_manifest.json の supervisor_program_timer 節）から", "生成される。生成は deploy_manifest.py（finish_stack.sh deploy /", "render-timer-conf）が stream_config.json の pod ブロックの値を", "埋めて行い、配置先は /run/supervisor/session.d/pod_selftimer.conf。", "生成された .conf を Pod 上で直接編集しない（再生成で上書きされる）。", "", "設計上の約束:", "- Pod 側自律終了タイマー（pod_selftimer.py）の常駐定義。最後の", "  歯止めであり、手元側が全て死んだ時だけ発火する。締切は手元側が", "  <work>/selftimer/deadline.json に宣言し（予測×2.0、下限は", "  予測+15分）、リトライ延長は extensions/ の追加ファイルで届く。", "- autostart=false: 開始は finish_stack.sh start の明示操作。", "- autorestart=unexpected: 状態は selftimer/state.json に永続化", "  され、再起動しても局面を引き継ぐ。発火済みのタイマーは終了せず", "  待機し続ける（exit すると再起動ループになるため）。異常終了時", "  のみ監督が再起動し、startretries=3 で有界。", "- stopasgroup/killasgroup=true: 停止時に子プロセス群ごと終わらせる。", "- ログは /tmp（Volume はクォータ枯渇の実績があるため書かない）。"], "fields": [["command", "__TIMER_PYTHON__ __TIMER_SCRIPT_PATH__"], ["directory", "__TIMER_WORK_DIR__"], ["environment", "SELFTIMER_DIR=\"__TIMER_DIR__\",SELFTIMER_WORK_DIR=\"__TIMER_WORK_DIR__\",SELFTIMER_FIN_LOG=\"__TIMER_FIN_LOG__\",SELFTIMER_FIN_STATE_DIR=\"__TIMER_FIN_STATE_DIR__\",SELFTIMER_OUT_DIR=\"__TIMER_OUT_DIR__\",SELFTIMER_FINAL_DIR=\"__TIMER_FINAL_DIR__\""], ["autostart", "false"], ["autorestart", "unexpected"], ["startsecs", "10"], ["startretries", "3"], ["stopsignal", "TERM"], ["stopwaitsecs", "10"], ["stopasgroup", "true"], ["killasgroup", "true"], ["stdout_logfile", "/tmp/pod_selftimer.log"], ["stdout_logfile_maxbytes", "0"], ["redirect_stderr", "true"]], "name": "pod_selftimer"}, "version": 2}
+{
+ "about": "Deployment manifest for the resident finishing stack (2026-12-17, placement-omission countermeasures stages 1+2; stage 3 = image bundling landed with the v0.1.6 image, 2026-12-17). Panel review: Gemini/Groq/OpenRouter, ~/workspace/runpod-tests/panel-placement-review-20261217/. This file is the canonical declaration of WHAT must be placed -- or, since v0.1.6, image-bundled and verified -- for a session's finishing stack to work. It holds no per-session values and no secrets: session specifics (paths, ssh destination) come from the session's stream_config.json, and secret material is only ever referenced by path (e.g. pod.ssh_identity), never copied here. finish_stack.sh carries its own required-id list (STACK_REQUIRED_IDS) and refuses to start/deploy/verify when this manifest does not cover it (the double guard against manifest leaks/staleness). Placement is performed by finish_stack.sh deploy (deploy_manifest.py); verification is finish_stack.sh verify, an extension of the preflight idea on the finish side (close_session.py --preflight remains the close side's). STAGE 3 (v0.1.6): the stable components (finish_server.py, launch_detached.sh, and the deploy tooling itself: this manifest, deploy_manifest.py, finish_stack.sh) are bundled into the image at /opt/pipeline/ and are VERIFY-ONLY here -- deploy no longer transfers them, and a hash drift between the Pod's image copies and the pipeline-tools canonicals fails verification loudly (the fix is an image rebuild, not a re-transfer). The supervisor session.d conf is GENERATED from this manifest's supervisor_program section by deploy_manifest.py; the former hand-written finish_server_supervisor.conf.tmpl was retired as a source (generator output is section-identical to the legacy template render; only comment lines differ). Per-session values and payloads stay outside the image. 2026-12-21: the Pod-side self-termination timer (pod_selftimer.py + its supervisor program, rendered from supervisor_program_timer) joined the manifest as per-session deployed items (not image-bundled); see pod_selftimer.py and pipeline-tools/README.md. 2026-12-22 (launch-drift fix, panel case-2): finish_stack.sh and this manifest itself moved from image-bundled/verify-only to per-session deployed (transferred + sha256-verified), because both are local-side artefacts whose image snapshots are never executed on the Pod and whose post-build changes drifted the verify gate. Lifecycle classification: IMAGE-FIXED (executed on the Pod from the image, verify-only here: finish_server.py, launch_detached.sh) / PROVENANCE-ONLY (image snapshot recorded, never gated on: deploy_manifest.py, since 2026-12-23) / SESSION-DEPLOYED (transferred + sha256-verified per session: finish_stack.sh, this manifest, pod_selftimer.py) / SESSION-GENERATED (shims, rendered supervisor confs) / POD-LOCAL (runner_set.py, presence only).",
+ "config_required_keys": {
+  "pod": [
+   "remote_session",
+   "work_dir",
+   "remote_out",
+   "remote_final_dir",
+   "fin_queue_dir",
+   "fin_log",
+   "runner",
+   "venv_python",
+   "base_payload_pattern",
+   "finish_job_template"
+  ],
+  "top_level": [
+   "backend",
+   "scenes"
+  ]
+ },
+ "local_files": [
+  {
+   "executable": true,
+   "generated": "podscp_put",
+   "id": "shim_podscp",
+   "note": "Delegation shim backends.PodBackend calls at finish-enqueue time. The sae-yukimi-onsen omission (2026-12-17): phase 1 forgot to create the shims and the orchestrator died on the first verdict. Content is generated deterministically from the session dir + this tools dir.",
+   "rel_path": "podscp.sh",
+   "verify": "content"
+  },
+  {
+   "executable": true,
+   "generated": "podscp_get",
+   "id": "shim_podscp_get",
+   "rel_path": "podscp_get.sh",
+   "verify": "content"
+  },
+  {
+   "executable": true,
+   "generated": "podssh",
+   "id": "shim_podssh",
+   "note": "Thin ssh shim with the session's connection parameters rendered from stream_config's pod block (dest/port/identity/proxy). Hand-writing it per session is prohibited in principle (runbook); the generator is the canonical writer.",
+   "rel_path": "podssh.sh",
+   "verify": "content"
+  },
+  {
+   "id": "stream_config",
+   "note": "The session's stream_config.json itself: must parse and carry every key the orchestrator / finish_stack / close executor read. Keys are listed under config_required_keys.",
+   "rel_path": null,
+   "verify": "config_keys"
+  }
+ ],
+ "pod_files": [
+  {
+   "deploy": false,
+   "executable": false,
+   "id": "finish_server_py",
+   "image_path": "/opt/pipeline/finish_server.py",
+   "note": "IMAGE-BUNDLED since v0.1.6 (stage 3): the image carries the canonical finish_server.py at /opt/pipeline/finish_server.py and the supervisor conf's FIN_SERVER_PATH defaults to that path. deploy no longer transfers it (the ayaka-onsen-duo omission -- conf pointed at a path nobody had transferred -- is now impossible by construction: the file exists in the image or the Pod is on the wrong image). verify hashes the IMAGE copy against the pipeline-tools canonical; drift means the local tools changed after the image build -> rebuild the image. A session may still override pod.fin_server_path, but the file at an override path is then the session's own responsibility (the heartbeat check catches a missing file at start).",
+   "source_kind": "image",
+   "source_tools_file": "finish_server.py",
+   "verify": "sha256"
+  },
+  {
+   "deploy": false,
+   "executable": true,
+   "id": "launch_detached_sh",
+   "image_path": "/opt/pipeline/launch_detached.sh",
+   "note": "IMAGE-BUNDLED since v0.1.6 (stage 3): launcher for --mode detached (pre-v0.1.5 images). finish_stack's LAUNCH_DETACHED_PATH defaults to the image path; verify hashes the image copy.",
+   "source_kind": "image",
+   "source_tools_file": "launch_detached.sh",
+   "verify": "sha256"
+  },
+  {
+   "deploy": true,
+   "dest_literal": "/run/supervisor/session.d/finish_server.conf",
+   "executable": false,
+   "id": "supervisor_conf",
+   "modes": [
+    "supervisor"
+   ],
+   "note": "GENERATED from this manifest's supervisor_program section by deploy_manifest.py (stage 3, v0.1.6): the former hand-written finish_server_supervisor.conf.tmpl was retired as a source to end the dual management (template + manifest structure check). The generator's [program] section is byte-identical to the legacy template render for the same values (equivalence is test-pinned; only comment lines differ). verify checks structure (program header + the configured finish_server.py command), not byte equality, so a re-render at start time can never false-fail.",
+   "source_generator": "supervisor_program",
+   "verify": "structure"
+  },
+  {
+   "deploy": false,
+   "dest_config_key": "fin_runner_set",
+   "dest_default": "{work}/runner_set.py",
+   "executable": false,
+   "id": "runner_set_py",
+   "source_kind": "pod_local",
+   "source_note": "Created on the Pod during setup: copied from the Pod-side myufinal set and patched per session. Since 2026-12-23 (sakura-qcless countermeasure) the creation is performed mechanically by session_launch's pod_setup step (pod_setup.py + the canonical runner_set_patch.py) when the file is absent; it is NOT shipped from pipeline-tools, so deploy cannot place it; verify only checks presence at the configured path.",
+   "verify": "exists"
+  },
+  {
+   "deploy": true,
+   "dest_config_key": "deployed_manifest_path",
+   "dest_default": "{work}/deploy_manifest.json",
+   "executable": false,
+   "id": "image_deploy_manifest",
+   "note": "SESSION-DEPLOYED since 2026-12-22 (launch-drift fix, panel case-2 companion; monju-launch-drift-20261222.md): the manifest itself is transferred per session to {work}/deploy_manifest.json (pod override: pod.deployed_manifest_path) and sha256-verified against the live local manifest. It was image-bundled at stage 3 and hash-verified against the image snapshot -- but the manifest is the declaration that defines the placement set, so ANY manifest change (including moving another item to session deployment) self-drifted against the frozen image snapshot and failed verify until a rebuild. Nothing on the Pod executes the snapshot; the local driver reads the live local manifest. The image's /opt/pipeline/deploy_manifest.json copy is now inert. Id kept for continuity with STACK_REQUIRED_IDS and history.",
+   "source_tools_file": "deploy_manifest.json",
+   "verify": "sha256"
+  },
+  {
+   "deploy": false,
+   "executable": false,
+   "id": "image_deploy_driver",
+   "image_path": "/opt/pipeline/deploy_manifest.py",
+   "note": "PROVENANCE-ONLY since 2026-12-23 (user decision; panel Gemini/OpenRouter agreed in monju-cosplay-incidents-20261223.md): the deploy driver / verifier itself, snapshotted into the image at v0.1.6 (stage 3). Nothing on the Pod executes this snapshot -- the LOCAL deploy_manifest.py is the driver that runs -- so verify no longer hash-gates it: it records the image copy's sha256 as provenance (which snapshot the image carries) and always passes. Hash-gating it failed stack_verify in rp1223-neneko-cosplay-test on a wording-only canonical edit and silently skipped the launch's remaining steps. The id stays declared (STACK_REQUIRED_IDS double guard) so the record cannot leak out of the manifest.",
+   "source_kind": "image",
+   "source_tools_file": "deploy_manifest.py",
+   "verify": "provenance"
+  },
+  {
+   "deploy": true,
+   "dest_config_key": "fin_stack_path",
+   "dest_default": "{work}/finish_stack.sh",
+   "executable": true,
+   "id": "image_finish_stack",
+   "note": "SESSION-DEPLOYED since 2026-12-22 (launch-drift fix, panel case-2; monju-launch-drift-20261222.md): finish_stack.sh runs on the LOCAL side (it drives ssh/scp against the Pod); the image copy at /opt/pipeline/finish_stack.sh was a provenance snapshot that nothing on the Pod executes, yet a wording-only canonical change after the v0.1.8 build (unit->resident strings, 2026-12-21) drifted its hash and failed stack_verify in 3 consecutive sessions (rp1222 A/B/test). Now transferred per session to {work}/finish_stack.sh (pod override: pod.fin_stack_path) and sha256-verified after transfer -- the same manifest-driven mechanism as pod_selftimer_py, so a placement omission fails loudly at deploy/verify instead of silently. The image copy is inert. Id kept (STACK_REQUIRED_IDS unchanged).",
+   "source_tools_file": "finish_stack.sh",
+   "verify": "sha256"
+  },
+  {
+   "deploy": true,
+   "dest_config_key": "selftimer_path",
+   "dest_default": "{work}/pod_selftimer.py",
+   "executable": true,
+   "id": "pod_selftimer_py",
+   "note": "Pod-side self-termination timer (2026-12-21, panel pod-timer review). DEPLOYED per session (transferred + sha256-verified like the generated confs), NOT image-bundled: the timer is new and still earning trust, and a tools update should reach the next session without an image rebuild. It is the LAST-resort backstop that fires only when the whole local side (VM, orchestrator, zombie guard) is gone; see pod_selftimer.py's docstring for the confirmed spec (deadline = estimate x 2.0, floor estimate + 15 min, retry extensions, Pod-internal progress as the firing yardstick, staged firing: stop work + preserve state, then self-terminate via the Pod-scoped injected key only -- the account API key is never placed on the Pod). Whether the injected key may actually terminate is UNVERIFIED until the next production session checks runpodctl on a real Pod.",
+   "source_tools_file": "pod_selftimer.py",
+   "verify": "sha256"
+  },
+  {
+   "deploy": true,
+   "dest_literal": "/run/supervisor/session.d/pod_selftimer.conf",
+   "executable": false,
+   "id": "supervisor_conf_timer",
+   "modes": [
+    "supervisor"
+   ],
+   "note": "GENERATED from this manifest's supervisor_program_timer section by deploy_manifest.py (same mechanism as supervisor_conf). Placed by deploy and re-rendered + re-placed by finish_stack.sh start, which also starts the pod_selftimer program. verify checks structure (program header + no unrendered placeholders).",
+   "source_generator": "supervisor_program_timer",
+   "verify": "structure"
+  }
+ ],
+ "pod_services": [
+  {
+   "id": "finish_server_service",
+   "max_age_sec": 20,
+   "note": "Functional liveness, not process existence: the server refreshes fin_state/heartbeat.json itself, so a live-but-wedged process with a stale heartbeat FAILS verification.",
+   "verify": "heartbeat"
+  },
+  {
+   "heartbeat_path": "{work}/selftimer/state.json",
+   "id": "selftimer_service",
+   "max_age_sec": 60,
+   "note": "Functional liveness of the Pod-side self-termination timer: pod_selftimer.py rewrites selftimer/state.json (updated_epoch) on every poll cycle (~20s), so a live-but-wedged timer with a stale state file FAILS verification, same discipline as the finish server's heartbeat.",
+   "verify": "heartbeat"
+  }
+ ],
+ "supervisor_program": {
+  "comment": [
+   "finish_server.conf -- pipeline-tools の配置マニフェスト",
+   "（deploy_manifest.json の supervisor_program 節）から生成される。",
+   "生成は deploy_manifest.py（finish_stack.sh deploy / render-conf）が",
+   "stream_config.json の pod ブロックの値を埋めて行い、配置先は",
+   "/run/supervisor/session.d/finish_server.conf。生成された .conf を",
+   "Pod 上で直接編集しない（再生成で上書きされる）。",
+   "",
+   "設計上の約束（イメージ同梱の session-program-template.conf と同一）:",
+   "- autostart=false: Pod 起動時に勝手に走らない。開始は finish_stack.sh",
+   "  の supervisorctl start による明示操作。",
+   "- autorestart=unexpected（2026-12-20 変更）: 仕上げサーバーの",
+   "  起動時自己温めが fail-fast（異常終了）で失敗を知らせる設計に",
+   "  なったため、異常終了時のみ監督が再起動する。startsecs=180 で",
+   "  「起動直後の即死」を起動失敗として数え、startretries=3 で",
+   "  再起動は有界（無限ループで Pod を回し続けない）。正常終了",
+   "  （exit 0）では再起動しない。従来の autorestart=false は",
+   "  「落ちたら heartbeat 途絶として見張り／締め側が気づく方がよい」",
+   "  という 2026-12-17 の判断だったが、温めの自己完結化（文殊相談",
+   "  2026-12-20）で失敗の検知は ready.json＋オーケストレータ監視＋",
+   "  アラートが担う形に変わったため、意図的に置き換えた。",
+   "  気づく方がよい（自動で起き直すと失敗が見えなくなる）。",
+   "- stopasgroup/killasgroup=true: 停止時に子プロセス群ごと終わらせる。",
+   "- ログは /tmp（Volume はクォータ枯渇の実績があるため書かない）。",
+   "- 起動時自己温めは意図的に未設定（2026-12-25 本人決定、",
+   "  monju-finish-warmup-20261225.md）: environment に FIN_WARMUP* を",
+   "  入れず、warmup_job.json も配置しない。サーバーは ready.json で",
+   "  state=disabled を宣言し、仕上げは最初のベースが生成された時点",
+   "  から始まって初回がコールドコストを払う。自己温めの仕組み自体は",
+   "  finish_server.py に残るが、本番セッションでは opt-in しない",
+   "  （tests/test_streaming_finish_safeguards.py が固定）。"
+  ],
+  "fields": [
+   [
+    "command",
+    "__FIN_PYTHON__ __FIN_SERVER_PATH__"
+   ],
+   [
+    "directory",
+    "__FIN_WORK_DIR__"
+   ],
+   [
+    "environment",
+    "FIN_WORK_DIR=\"__FIN_WORK_DIR__\",FIN_OUT_DIR=\"__FIN_OUT_DIR__\",FIN_FINAL_DIR=\"__FIN_FINAL_DIR__\",FIN_QUEUE_DIR=\"__FIN_QUEUE_DIR__\",FIN_RUNNER_SET=\"__FIN_RUNNER_SET__\""
+   ],
+   [
+    "autostart",
+    "false"
+   ],
+   [
+    "autorestart",
+    "unexpected"
+   ],
+   [
+    "startsecs",
+    "180"
+   ],
+   [
+    "startretries",
+    "3"
+   ],
+   [
+    "stopsignal",
+    "TERM"
+   ],
+   [
+    "stopwaitsecs",
+    "15"
+   ],
+   [
+    "stopasgroup",
+    "true"
+   ],
+   [
+    "killasgroup",
+    "true"
+   ],
+   [
+    "stdout_logfile",
+    "/tmp/finish_server.log"
+   ],
+   [
+    "stdout_logfile_maxbytes",
+    "0"
+   ],
+   [
+    "redirect_stderr",
+    "true"
+   ]
+  ],
+  "name": "finish_server"
+ },
+ "supervisor_program_timer": {
+  "comment": [
+   "pod_selftimer.conf -- pipeline-tools の配置マニフェスト",
+   "（deploy_manifest.json の supervisor_program_timer 節）から",
+   "生成される。生成は deploy_manifest.py（finish_stack.sh deploy /",
+   "render-timer-conf）が stream_config.json の pod ブロックの値を",
+   "埋めて行い、配置先は /run/supervisor/session.d/pod_selftimer.conf。",
+   "生成された .conf を Pod 上で直接編集しない（再生成で上書きされる）。",
+   "",
+   "設計上の約束:",
+   "- Pod 側自律終了タイマー（pod_selftimer.py）の常駐定義。最後の",
+   "  歯止めであり、手元側が全て死んだ時だけ発火する。締切は手元側が",
+   "  <work>/selftimer/deadline.json に宣言し（予測×2.0、下限は",
+   "  予測+15分）、リトライ延長は extensions/ の追加ファイルで届く。",
+   "- autostart=false: 開始は finish_stack.sh start の明示操作。",
+   "- autorestart=unexpected: 状態は selftimer/state.json に永続化",
+   "  され、再起動しても局面を引き継ぐ。発火済みのタイマーは終了せず",
+   "  待機し続ける（exit すると再起動ループになるため）。異常終了時",
+   "  のみ監督が再起動し、startretries=3 で有界。",
+   "- stopasgroup/killasgroup=true: 停止時に子プロセス群ごと終わらせる。",
+   "- ログは /tmp（Volume はクォータ枯渇の実績があるため書かない）。"
+  ],
+  "fields": [
+   [
+    "command",
+    "__TIMER_PYTHON__ __TIMER_SCRIPT_PATH__"
+   ],
+   [
+    "directory",
+    "__TIMER_WORK_DIR__"
+   ],
+   [
+    "environment",
+    "SELFTIMER_DIR=\"__TIMER_DIR__\",SELFTIMER_WORK_DIR=\"__TIMER_WORK_DIR__\",SELFTIMER_FIN_LOG=\"__TIMER_FIN_LOG__\",SELFTIMER_FIN_STATE_DIR=\"__TIMER_FIN_STATE_DIR__\",SELFTIMER_OUT_DIR=\"__TIMER_OUT_DIR__\",SELFTIMER_FINAL_DIR=\"__TIMER_FINAL_DIR__\""
+   ],
+   [
+    "autostart",
+    "false"
+   ],
+   [
+    "autorestart",
+    "unexpected"
+   ],
+   [
+    "startsecs",
+    "10"
+   ],
+   [
+    "startretries",
+    "3"
+   ],
+   [
+    "stopsignal",
+    "TERM"
+   ],
+   [
+    "stopwaitsecs",
+    "10"
+   ],
+   [
+    "stopasgroup",
+    "true"
+   ],
+   [
+    "killasgroup",
+    "true"
+   ],
+   [
+    "stdout_logfile",
+    "/tmp/pod_selftimer.log"
+   ],
+   [
+    "stdout_logfile_maxbytes",
+    "0"
+   ],
+   [
+    "redirect_stderr",
+    "true"
+   ]
+  ],
+  "name": "pod_selftimer"
+ },
+ "version": 2,
+ "pod_components": {
+  "note": "Generation-side ComfyUI components (2026-12-23, d31 accident 1: ComfyUI_IPAdapter_plus was in no image, no manifest and no session setup -- only in a past session memo -- so the first IPAdapter payload failed with HTTP 400 ten minutes into the session). Placed per session by deploy, split by size per the panel's reservation: the custom node is placed on the Pod by git at a pinned commit (the commit hash IS the content verification; a changed node triggers a ComfyUI restart via supervisorctl); the two large models (about 848 MB + about 2.5 GB) are NOT transferred per session -- canonical copies live on the RunPod Volume (volume_root) and are symlinked into the ComfyUI model dirs; a model missing from the Volume is downloaded on the Pod from Hugging Face once and verified by size + sha256 before linking. verify checks the node HEAD + required files and the model hashes at their ComfyUI destinations. probe_nodes names node classes that must exist in the live ComfyUI; the probe-nodes subcommand unions them with the class_types extracted mechanically from the session payloads (OpenRouter's suggestion) and fails the launch before generation starts if any is missing. 2026-12-24 (usage gating, user decision): all three items carry gated_by_usage and are placed/verified only when the session's payloads actually use IPAdapter (see the usage_gate section); a gated node's probe_nodes are likewise required only in such sessions.",
+  "comfyui_root": "/opt/comfyui",
+  "volume_root": "/workspace/_shared_models",
+  "usage_gate": {
+   "note": "Usage gating (2026-12-24, user decision): items flagged gated_by_usage are placed and verified ONLY when the session actually uses them. stack_deploy's per-item durations (deploy_durations.json) showed the three IPAdapter items cost about 48 s of every session start (node 16.7 s / clip_vision 15.9 s / model 15.0 s) even though generation uses IPAdapter only for guide-image scenes. The gate is MECHANICAL, never a hand flag: deploy_manifest.component_usage scans the session payloads (<session>/payloads/*.json, the same set the node probe reads) and the gate opens when any payload class_type starts with one of class_type_prefixes, or any payload text names a gated model's destination file (derived from the model's dest basename, so an explicit IPAdapterModelLoader / CLIPVisionLoader reference also opens it). The Volume residency of the models is unchanged (2026-12-23 user decision); only the per-session local placement default changes. Fail-safe: gated items with NO usable detection signal declared are treated as used (placed), never skipped. The node probe remains the backstop: payload class_types are always unioned into the required set, so a payload that somehow references a node the gate did not place still fails the launch before generation starts.",
+   "class_type_prefixes": [
+    "IPAdapter"
+   ]
+  },
+  "custom_nodes": [
+   {
+    "id": "ipadapter_plus_node",
+    "gated_by_usage": true,
+    "dir_name": "ComfyUI_IPAdapter_plus",
+    "repo": "https://github.com/cubiq/ComfyUI_IPAdapter_plus",
+    "commit": "a0f451a5113cf9becb0847b92884cb10cbdec0ef",
+    "required_files": [
+     "IPAdapterPlus.py"
+    ],
+    "probe_nodes": [
+     "IPAdapterAdvanced",
+     "IPAdapterUnifiedLoader"
+    ]
+   }
+  ],
+  "models": [
+   {
+    "id": "ipadapter_plus_sdxl_model",
+    "gated_by_usage": true,
+    "volume_rel": "ipadapter/ip-adapter-plus_sdxl_vit-h.safetensors",
+    "dest": "/opt/comfyui/models/ipadapter/ip-adapter-plus_sdxl_vit-h.safetensors",
+    "sha256": "3f5062b8400c94b7159665b21ba5c62acdcd7682262743d7f2aefedef00e6581",
+    "size": 847517512,
+    "hf_repo": "h94/IP-Adapter",
+    "hf_path": "sdxl_models/ip-adapter-plus_sdxl_vit-h.safetensors"
+   },
+   {
+    "id": "clip_vision_vith_model",
+    "gated_by_usage": true,
+    "volume_rel": "clip_vision/CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
+    "dest": "/opt/comfyui/models/clip_vision/CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
+    "sha256": "6ca9667da1ca9e0b0f75e46bb030f7e011f44f86cbfb8d5a36590fcd7507b030",
+    "size": 2528373448,
+    "hf_repo": "h94/IP-Adapter",
+    "hf_path": "models/image_encoder/model.safetensors",
+    "note": "The HF source is the image-encoder model.safetensors of h94/IP-Adapter (size and sha256 verified against the file placed in rp1219 / rp1223-d31); on the Pod it carries the conventional CLIP-ViT-H name the IPAdapter loader expects."
+   }
+  ]
+ }
+}

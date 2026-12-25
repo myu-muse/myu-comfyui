@@ -10,7 +10,9 @@
 #              Pre-v0.1.5 images can use --mode detached
 #              (launch_detached.sh, the old way).
 #   Local side stream_orchestrator.py under orchestrator_service.sh
-#              (systemd supervision). It watches verdicts.json, which
+#              (session-resident background process since 2026-12-22;
+#              the systemd unit form was retired -- see README).
+#              It watches verdicts.json, which
 #              phase 1 initializes to {"done": false}; with no verdicts
 #              it touches nothing.
 #   Closer     close_session.py under close_executor_service.sh. It
@@ -114,7 +116,7 @@ TOOLS="$(cd "$(dirname "$0")" && pwd)"
 # verified (the double guard; deploy_manifest.py cross-checks it
 # against deploy_manifest.json on start/deploy/verify). Keep this in
 # sync with reality on THIS side; a mismatch is supposed to be loud.
-STACK_REQUIRED_IDS="finish_server_py launch_detached_sh supervisor_conf runner_set_py finish_server_service shim_podscp shim_podscp_get shim_podssh stream_config image_deploy_manifest image_deploy_driver image_finish_stack pod_selftimer_py supervisor_conf_timer selftimer_service"
+STACK_REQUIRED_IDS="finish_server_py launch_detached_sh supervisor_conf runner_set_py finish_server_service shim_podscp shim_podscp_get shim_podssh stream_config image_deploy_manifest image_deploy_driver image_finish_stack pod_selftimer_py supervisor_conf_timer selftimer_service ipadapter_plus_node ipadapter_plus_sdxl_model clip_vision_vith_model"
 
 err() { echo "${PROG}: ERROR: $*" >&2; }
 die2() { err "$*"; exit 2; }
@@ -203,7 +205,7 @@ EOF
 [ -n "$FIN_WORK_DIR" ] || die2 "stream_config.json pod.remote_session is not set (needed as FIN_WORK_DIR)"
 case "$SSH_DEST" in
   *@*) : ;;
-  *) die2 "ssh_dest must be user@host (got: '${SSH_DEST:-<unset>}'; set pod.ssh_dest in stream_config.json or POD_SSH_DEST)" ;;
+  *) die2 "ssh_dest must be user@host (got: '${SSH_DEST:-<unset>}'; the endpoint is resolved by session_launch from the Pod ID and passed as POD_SSH_DEST -- run via the launcher, or set POD_SSH_DEST/POD_SSH_PORT; stream_config's pod.ssh_dest is only a legacy fallback)" ;;
 esac
 case "$SSH_DEST" in
   *@*:*) die2 "ssh_dest must not contain ':' (port goes in ssh_port)" ;;
@@ -226,6 +228,20 @@ SSH_ARGS+=("$SSH_DEST")
 run_ssh() {
   local cmd="$1" tmo="${2:-$SSH_TIMEOUT}"
   timeout "$tmo" "${SSH_ARGS[@]}" "$cmd"
+}
+
+# ------------------------------------------------- start timings
+# Measurement only (2026-12-24): per-component seconds for the
+# `start` path, reported inside FINISH_STACK_RESULT's "timings".
+# stack_start used to surface only each component's end state, so
+# its ~71s could not be decomposed afterwards. Timing never gates
+# or reorders anything.
+nowf() { date +%s.%N; }
+dur_since() { awk -v a="$1" -v b="$(nowf)" 'BEGIN{printf "%.1f", b - a}'; }
+TIMINGS_FRAG=""
+add_timing() {  # <name> <seconds>
+  [ -n "$TIMINGS_FRAG" ] && TIMINGS_FRAG="$TIMINGS_FRAG, "
+  TIMINGS_FRAG="$TIMINGS_FRAG\"$1\": $2"
 }
 
 # ------------------------------------------------------- conf rendering
@@ -416,11 +432,14 @@ case "$MODE_CMD" in
   start)
     # Double guard: the manifest must cover everything this script
     # needs BEFORE anything is launched. Purely local; no Pod I/O.
+    _t_seg="$(nowf)"
     if ! FINISH_STACK_REQUIRED_IDS="$STACK_REQUIRED_IDS" \
         python3 "$TOOLS/deploy_manifest.py" "$SESSION_DIR" \
           check-consistency; then
       die2 "deploy_manifest.json does not cover finish_stack's own requirements (see above); fix the manifest or STACK_REQUIRED_IDS"
     fi
+    add_timing consistency "$(dur_since "$_t_seg")"
+    _t_seg="$(nowf)"
     fin_state="started"
     if heartbeat_fresh; then
       fin_state="already_running"
@@ -437,6 +456,8 @@ case "$MODE_CMD" in
         die1 "finish_server heartbeat not confirmed within ${HEARTBEAT_WAIT_SEC}s -- stack NOT started; diagnose at setup time, not mid-session"
       fi
     fi
+    add_timing finish_server "$(dur_since "$_t_seg")"
+    _t_seg="$(nowf)"
     timer_state="skipped_detached"
     if [ "$STACK_MODE" = "supervisor" ]; then
       timer_state="started"
@@ -452,6 +473,8 @@ case "$MODE_CMD" in
         fi
       fi
     fi
+    add_timing selftimer "$(dur_since "$_t_seg")"
+    _t_seg="$(nowf)"
     orch_state="started"
     orch_out="$("$ORCH_SERVICE" "$SESSION_DIR" 2>&1)" || die1 "orchestrator_service.sh failed: $orch_out"
     printf '%s\n' "$orch_out"
@@ -459,8 +482,10 @@ case "$MODE_CMD" in
       *"already active"*) orch_state="already_running" ;;
     esac
     if ! wait_unit_active "$ORCH_SERVICE"; then
-      die1 "orchestrator unit did not come up active"
+      die1 "orchestrator resident did not come up active"
     fi
+    add_timing orchestrator "$(dur_since "$_t_seg")"
+    _t_seg="$(nowf)"
     close_state="started"
     close_out="$("$CLOSE_SERVICE" "$SESSION_DIR" 2>&1)" || die1 "close_executor_service.sh failed: $close_out"
     printf '%s\n' "$close_out"
@@ -468,9 +493,10 @@ case "$MODE_CMD" in
       *"already active"*) close_state="already_running" ;;
     esac
     if ! wait_unit_active "$CLOSE_SERVICE"; then
-      die1 "close executor unit did not come up active"
+      die1 "close executor resident did not come up active"
     fi
-    echo "FINISH_STACK_RESULT {\"finish_server\": \"$fin_state\", \"selftimer\": \"$timer_state\", \"orchestrator\": \"$orch_state\", \"close_executor\": \"$close_state\", \"mode\": \"$STACK_MODE\"}"
+    add_timing close_executor "$(dur_since "$_t_seg")"
+    echo "FINISH_STACK_RESULT {\"finish_server\": \"$fin_state\", \"selftimer\": \"$timer_state\", \"orchestrator\": \"$orch_state\", \"close_executor\": \"$close_state\", \"mode\": \"$STACK_MODE\", \"timings\": {$TIMINGS_FRAG}}"
     ;;
   status)
     ps="$(pod_status)"

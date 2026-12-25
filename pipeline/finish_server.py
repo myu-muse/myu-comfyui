@@ -27,11 +27,18 @@ Hardening (runbook 2026-12-16 design):
   * Idempotency: a job_id (job["name"]) that already reached state=done
     is never executed again; a re-dropped file is filed away as a
     duplicate.
-  * Transient failures (OOM / connection blips / timeouts -- classified
-    by error text) are retried inside the server up to FIN_MAX_ATTEMPTS
-    (default 3). Anything else goes straight to fin_failed/. A failed
-    job is NEVER moved back to the queue automatically (no infinite
-    retry loop); re-queueing is a human/parent decision.
+  * ONE attempt per job (2026-12-25, panel streaming-finish review,
+    monju-streaming-finish-20261225.md): the server never retries a
+    failed job in place. Any failure -- the runner raising, or
+    reporting status="transient_error" -- is terminal HERE: the job
+    is filed to fin_failed/, the state file and the fin_log record
+    carry the error, and the loop moves on to the next job. Whether
+    a failed cut is re-queued is a parent/orchestrator decision (the
+    orchestrator's bounded, event-logged re-enqueue), never this
+    server's silent reflex: an in-server retry loop (the pre-2026-12-25
+    FIN_MAX_ATTEMPTS behaviour) hid failures from the layers that own
+    the session state and could stall behind a poisoned job. A failed
+    job is NEVER moved back to the queue by this server.
   * Crash recovery: files left in fin_processing/ at startup (server
     died mid-job) are moved back to fin_queue/ once; idempotency keeps
     already-done jobs from re-running.
@@ -43,7 +50,6 @@ session (the old flow patched paths per session):
   FIN_FINAL_DIR   finals dir               (default <work>_final)
   FIN_QUEUE_DIR   queue dir                (default <work>/fin_queue)
   FIN_RUNNER_SET  runner_set.py path       (default <work>/runner_set.py)
-  FIN_MAX_ATTEMPTS transient retry cap     (default 3)
   FIN_POLL_SEC    queue poll interval      (default 2)
   FIN_HEARTBEAT_SEC heartbeat interval     (default 10)
   FINISH_FAKE_RUNNER  path to a python file defining run(job, ctx) ->
@@ -127,7 +133,6 @@ FAKE_RUNNER = os.environ.get("FINISH_FAKE_RUNNER")
 SERVER_LOG = os.environ.get("FIN_SERVER_LOG",
                             os.path.join(OUT, "finish_server.log"))
 FD_HYGIENE = os.environ.get("FIN_FD_HYGIENE", "1") != "0"
-MAX_ATTEMPTS = int(os.environ.get("FIN_MAX_ATTEMPTS", "3"))
 POLL_SEC = float(os.environ.get("FIN_POLL_SEC", "2"))
 HEARTBEAT_SEC = float(os.environ.get("FIN_HEARTBEAT_SEC", "10"))
 # Startup self-warmup (2026-12-20; see the module docstring).
@@ -143,26 +148,16 @@ READY_PATH = os.path.join(STATE, "ready.json")
 for d in (QUEUE, PROCESSING, DONE, FAILED, QUARANTINE, STATE, OUT, FINAL):
     os.makedirs(d, exist_ok=True)
 
-TRANSIENT_PATTERNS = (
-    "out of memory", "cuda out of memory", "cublas", "connection",
-    "timed out", "timeout", "temporarily", "broken pipe", "eof occurred",
-    "reset by peer", "resource temporarily unavailable", "device busy",
-)
-
-
 class TransientError(Exception):
-    """Raised for failures classified as temporary (retry in-server)."""
+    """Raised when the runner reports a transient-class failure
+    (status="transient_error"). Since 2026-12-25 the class only
+    preserves the runner's own classification in the recorded error
+    text: the failure is terminal in this server like any other
+    (one attempt, no in-server retry)."""
 
 
 def now():
     return round(time.time(), 1)
-
-
-def is_transient(exc):
-    if isinstance(exc, TransientError):
-        return True
-    msg = (type(exc).__name__ + " " + str(exc)).lower()
-    return any(p in msg for p in TRANSIENT_PATTERNS)
 
 
 def atomic_write_json(path, obj):
@@ -554,48 +549,43 @@ def process_file(fn):
         phases[s] = now()
         write_state(name, stage=s)
 
-    attempt = 0
-    while True:
-        attempt += 1
-        write_state(name, stage="running", attempts=attempt)
-        rec["start_epoch"] = now()
-        phases["attempt_start"] = rec["start_epoch"]
-        try:
-            result = execute(job, ppath, stage_cb=_stage)
-            if isinstance(result, dict) and result.get("status") == "transient_error":
-                raise TransientError(str(result.get("error", "")))
-            rec["end_epoch"] = now()
-            phases["end"] = rec["end_epoch"]
-            rec["phases"] = dict(phases)
-            rec.update({k: result.get(k) for k in
-                        ("status", "stages", "total", "final_cos")})
-            if result.get("ek_override") is not None:
-                rec["ek_override"] = result["ek_override"]
-            move(ppath, DONE)
-            write_state(name, state="done", stage="done",
-                        attempts=attempt, error=None)
-            log(rec)
-            print("FIN_DONE", name, rec.get("status"), flush=True)
-            return
-        except Exception as e:
-            rec["end_epoch"] = now()
-            phases["end"] = rec["end_epoch"]
-            rec["phases"] = dict(phases)
-            if is_transient(e) and attempt < MAX_ATTEMPTS:
-                write_state(name, stage="retry_wait", attempts=attempt,
-                            error=str(e)[:300])
-                print("FIN_RETRY", name, attempt, str(e)[:120], flush=True)
-                time.sleep(min(2 * attempt, 10))
-                continue
-            rec["status"] = "server_error"
-            rec["error"] = str(e)[:300]
-            rec["attempts"] = attempt
-            move(ppath, FAILED)
-            write_state(name, state="failed", stage="failed",
-                        attempts=attempt, error=str(e)[:300])
-            log(rec)
-            print("FIN_FAILED", name, str(e)[:120], flush=True)
-            return
+    # ONE attempt (2026-12-25; see the module docstring): success
+    # files the job to fin_done/, ANY failure files it to fin_failed/
+    # with the error recorded in the state file and the fin_log, and
+    # the loop moves on to the next job either way. No retry here.
+    write_state(name, stage="running", attempts=1)
+    rec["start_epoch"] = now()
+    phases["attempt_start"] = rec["start_epoch"]
+    try:
+        result = execute(job, ppath, stage_cb=_stage)
+        if isinstance(result, dict) and result.get("status") == "transient_error":
+            raise TransientError(str(result.get("error", "")))
+        rec["end_epoch"] = now()
+        phases["end"] = rec["end_epoch"]
+        rec["phases"] = dict(phases)
+        rec.update({k: result.get(k) for k in
+                    ("status", "stages", "total", "final_cos")})
+        if result.get("ek_override") is not None:
+            rec["ek_override"] = result["ek_override"]
+        move(ppath, DONE)
+        write_state(name, state="done", stage="done",
+                    attempts=1, error=None)
+        log(rec)
+        print("FIN_DONE", name, rec.get("status"), flush=True)
+        return
+    except Exception as e:
+        rec["end_epoch"] = now()
+        phases["end"] = rec["end_epoch"]
+        rec["phases"] = dict(phases)
+        rec["status"] = "server_error"
+        rec["error"] = str(e)[:300]
+        rec["attempts"] = 1
+        move(ppath, FAILED)
+        write_state(name, state="failed", stage="failed",
+                    attempts=1, error=str(e)[:300])
+        log(rec)
+        print("FIN_FAILED", name, str(e)[:120], flush=True)
+        return
 
 
 def fd_hygiene():
